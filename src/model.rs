@@ -140,7 +140,6 @@ pub enum DevKind {
     IotThermostat,
     IotLight,
     HomeGateway,
-    Sumavision,
     WifiRouter,
 }
 
@@ -152,7 +151,6 @@ pub enum Category {
     EndDevices,
     Telephony,
     Iot,
-    Iptv,
 }
 
 impl Category {
@@ -164,11 +162,10 @@ impl Category {
             Category::EndDevices => "Конечные устройства",
             Category::Telephony => "Телефония",
             Category::Iot => "IoT",
-            Category::Iptv => "IPTV",
         }
     }
 
-    pub fn all() -> [Category; 7] {
+    pub fn all() -> [Category; 6] {
         [
             Category::Routers,
             Category::Switches,
@@ -176,7 +173,6 @@ impl Category {
             Category::EndDevices,
             Category::Telephony,
             Category::Iot,
-            Category::Iptv,
         ]
     }
 }
@@ -189,7 +185,7 @@ pub enum PortMedia {
 }
 
 impl DevKind {
-    pub const ALL: [DevKind; 36] = [
+    pub const ALL: [DevKind; 35] = [
         DevKind::Esr10,
         DevKind::Esr12v,
         DevKind::Esr20,
@@ -224,7 +220,6 @@ impl DevKind {
         DevKind::IotThermostat,
         DevKind::IotLight,
         DevKind::HomeGateway,
-        DevKind::Sumavision,
         DevKind::WifiRouter,
     ];
 
@@ -264,7 +259,6 @@ impl DevKind {
             DevKind::IotThermostat => "iotthermo",
             DevKind::IotLight => "iotlight",
             DevKind::HomeGateway => "homegateway",
-            DevKind::Sumavision => "sumavision",
             DevKind::WifiRouter => "wifirouter",
         }
     }
@@ -309,7 +303,6 @@ impl DevKind {
             DevKind::IotThermostat => "Термостат",
             DevKind::IotLight => "IoT-лампа",
             DevKind::HomeGateway => "Home Gateway",
-            DevKind::Sumavision => "Sumavision IPTV",
             DevKind::WifiRouter => "Router Wi-Fi 4p",
         }
     }
@@ -350,7 +343,6 @@ impl DevKind {
             DevKind::IotThermostat => "IoT-термостат",
             DevKind::IotLight => "IoT-лампа",
             DevKind::HomeGateway => "IoT-шлюз Home Gateway",
-            DevKind::Sumavision => "IPTV-головная станция Sumavision",
             DevKind::WifiRouter => "Беспроводной маршрутизатор Wi-Fi 6",
         }
     }
@@ -389,7 +381,6 @@ impl DevKind {
             | DevKind::IotThermostat
             | DevKind::IotLight
             | DevKind::HomeGateway => Category::Iot,
-            DevKind::Sumavision => Category::Iptv,
         }
     }
 
@@ -432,7 +423,7 @@ impl DevKind {
     }
 
     pub fn is_server(self) -> bool {
-        matches!(self, DevKind::Server | DevKind::Sumavision)
+        self == DevKind::Server
     }
 
     pub fn is_wireless_router(self) -> bool {
@@ -515,7 +506,6 @@ impl DevKind {
                     "IP Phone "
                 }
             }
-            Category::Iptv => "Sumavision ",
             Category::Iot => match self {
                 DevKind::HomeGateway => "Gateway ",
                 DevKind::IotCamera => "Camera ",
@@ -560,7 +550,6 @@ impl DevKind {
             | DevKind::IotThermostat
             | DevKind::IotLight => (94, 204, 160),
             DevKind::HomeGateway => (86, 190, 232),
-            DevKind::Sumavision => (226, 92, 58),
             DevKind::WifiRouter => (52, 172, 158),
         }
     }
@@ -657,10 +646,6 @@ impl DevKind {
             DevKind::HomeGateway => {
                 v.extend(gi(4));
                 v.push(("wlan0".to_string(), PortMedia::Wireless));
-            }
-            DevKind::Sumavision => {
-                v.extend(gi(4));
-                v.extend(sfp(2));
             }
             DevKind::WifiRouter => {
                 v.push(("gi1/0/1".to_string(), PortMedia::Copper));
@@ -1342,61 +1327,13 @@ pub struct IotServiceCfg {
     pub remote_api: bool,
 }
 
-#[derive(Clone, Debug)]
-pub struct IptvChannel {
-    pub number: u16,
-    pub name: String,
-    pub group: String,
-    pub multicast: String,
+#[derive(Clone, Debug, Default)]
+pub struct NatCfg {
     pub enabled: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct IptvCfg {
-    pub enabled: bool,
-    pub rutube: bool,
-    pub epg: bool,
-    pub cas: bool,
-    pub package: String,
-    pub channels: Vec<IptvChannel>,
-}
-
-impl Default for IptvCfg {
-    fn default() -> Self {
-        let names = [
-            ("Первый", "Федеральные"),
-            ("Россия 1", "Федеральные"),
-            ("Матч ТВ", "Спорт"),
-            ("НТВ", "Федеральные"),
-            ("Пятый канал", "Федеральные"),
-            ("Россия К", "Познавательные"),
-            ("Карусель", "Детские"),
-            ("ОТР", "Федеральные"),
-            ("ТВЦ", "Федеральные"),
-            ("РЕН ТВ", "Развлекательные"),
-            ("Спас", "Познавательные"),
-            ("Звезда", "Познавательные"),
-        ];
-        let channels = names
-            .iter()
-            .enumerate()
-            .map(|(i, (name, group))| IptvChannel {
-                number: (i + 1) as u16,
-                name: (*name).to_string(),
-                group: (*group).to_string(),
-                multicast: format!("239.0.0.{}:1234", i + 1),
-                enabled: true,
-            })
-            .collect();
-        Self {
-            enabled: false,
-            rutube: true,
-            epg: true,
-            cas: true,
-            package: "Базовый HD".to_string(),
-            channels,
-        }
-    }
+    /// Внутренний интерфейс (например vlan1 или gi1/0/2).
+    pub inside: String,
+    /// Внешний интерфейс (например gi1/0/1).
+    pub outside: String,
 }
 
 #[derive(Clone, Debug)]
@@ -1486,10 +1423,10 @@ pub struct Device {
     pub pbx: PbxCfg,
     /// Серверные сервисы (DHCP, DNS, HTTP, TFTP, Email, FTP, NTP, AAA, IoT).
     pub server: ServerCfg,
-    /// IPTV-головная станция Sumavision и клиентский портал.
-    pub iptv: IptvCfg,
     /// Беспроводная конфигурация (точка доступа или клиент).
     pub wireless: WirelessCfg,
+    /// NAT/PAT трансляция адресов.
+    pub nat: NatCfg,
     /// IoT-регистрация устройства (для IoT-устройств и шлюзов).
     pub iot: IotCfg,
     /// Пользовательская программа устройства (мини-язык, как в PT).
@@ -1560,8 +1497,8 @@ impl Device {
             voip: VoipCfg::default(),
             pbx: PbxCfg::default(),
             server: ServerCfg::default(),
-            iptv: IptvCfg::default(),
             wireless: WirelessCfg::default(),
+            nat: NatCfg::default(),
             iot: IotCfg::default(),
             program: String::new(),
         };
@@ -1574,10 +1511,6 @@ impl Device {
         }
         if kind.is_wireless_client() {
             dev.wireless.enabled = true;
-        }
-        if kind == DevKind::Sumavision {
-            dev.iptv.enabled = true;
-            dev.server.http.enabled = true;
         }
         if kind.is_iot_gateway() {
             dev.server.iot.enabled = true;
@@ -1769,7 +1702,6 @@ impl Device {
             Category::EndDevices => format!("{} host software", self.model()),
             Category::Telephony => format!("NTS PBX Software, Version 1.4.1, {}", self.model()),
             Category::Iot => format!("NTS IoT Software, Version 1.0.3, {}", self.model()),
-            Category::Iptv => format!("Sumavision IPTV Software, Version 3.8.1, {}", self.model()),
         }
     }
 
@@ -1998,6 +1930,16 @@ impl Device {
                 if self.wireless.hidden {
                     s.push_str("wireless hidden\n");
                 }
+            }
+            s.push_str("!\n");
+        }
+        if self.nat.enabled {
+            s.push_str("ip nat enable\n");
+            if !self.nat.inside.is_empty() {
+                s.push_str(&format!("ip nat inside {}\n", self.nat.inside));
+            }
+            if !self.nat.outside.is_empty() {
+                s.push_str(&format!("ip nat outside {}\n", self.nat.outside));
             }
             s.push_str("!\n");
         }

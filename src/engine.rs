@@ -995,6 +995,7 @@ pub struct PingResult {
     pub rtt_ms: u32,
     pub encrypted: bool,
     pub tunnel: bool,
+    pub nat: Vec<String>,
 }
 
 impl PingResult {
@@ -1131,6 +1132,49 @@ fn tunnel_up(topo: &Topology, _dev: DevId, tunnel: &Tunnel) -> Result<DevId, Str
 }
 
 /// Симуляция ping. `src_iface` — предпочтительный интерфейс источника.
+fn nat_inside_net(dev: &Device) -> Option<Ipv4Net> {
+    if dev.nat.inside.is_empty() {
+        return None;
+    }
+    dev.iface_ip(&dev.nat.inside)
+}
+
+fn nat_same_iface(a: &str, b: &str) -> bool {
+    !a.is_empty() && normalize_ifname(a) == normalize_ifname(b)
+}
+
+/// PAT: если пакет идёт с inside на outside, возвращает (внешний IP, описание).
+fn nat_translate(dev: &Device, flow_src: Ipv4Addr, dst: Ipv4Addr, egress: &str) -> Option<(Ipv4Addr, String)> {
+    if !dev.nat.enabled || !nat_same_iface(egress, &dev.nat.outside) {
+        return None;
+    }
+    let inside_net = nat_inside_net(dev)?;
+    if !inside_net.contains(flow_src) {
+        return None;
+    }
+    let outside_ip = dev.iface_ip(&dev.nat.outside)?.addr;
+    let h = u32::from(flow_src) ^ u32::from(dst).rotate_left(7) ^ 0x9e37_79b9;
+    let port = 40000 + (h % 20000) as u16;
+    Some((
+        outside_ip,
+        format!(
+            "NAT PAT {}:{} -> {}:{} ({} -> {})",
+            flow_src, port, outside_ip, port, dev.nat.inside, dev.nat.outside
+        ),
+    ))
+}
+
+/// Входящий пакет снаружи без активной сессии PAT отбрасывается.
+fn nat_inbound_drop(dev: &Device, flow_src: Ipv4Addr, dst: Ipv4Addr, egress: &str) -> bool {
+    if !dev.nat.enabled || !nat_same_iface(egress, &dev.nat.inside) {
+        return false;
+    }
+    match nat_inside_net(dev) {
+        Some(net) => net.contains(dst) && !net.contains(flow_src),
+        None => false,
+    }
+}
+
 pub fn simulate_ping(
     topo: &Topology,
     src_dev: DevId,
@@ -1181,7 +1225,10 @@ pub fn simulate_ping(
         rtt_ms: 1,
         encrypted: false,
         tunnel: false,
+        nat: Vec::new(),
     };
+
+    let mut flow_src = sip;
 
     if src.kind.is_end_device() && src.gateway.is_none() {
         let local = src.local_route(dst_ip).is_some();
@@ -1264,8 +1311,23 @@ pub fn simulate_ping(
         if route.proto == RouteProto::Connected {
             // Доставка внутри подключённой сети.
             let iface = route.iface.clone().unwrap_or_default();
+            let mut iter_nat_note = String::new();
+            if nat_inbound_drop(dev, flow_src, dst_ip, &iface) {
+                result.message = format!(
+                    "NAT ({}): входящий пакет {} -> {} отброшен — нет активной сессии трансляции",
+                    dev.name, flow_src, dst_ip
+                );
+                return result;
+            }
+            if let Some((outside_ip, desc)) = nat_translate(dev, flow_src, dst_ip, &iface) {
+                if !result.nat.contains(&desc) {
+                    result.nat.push(desc.clone());
+                }
+                iter_nat_note = desc;
+                flow_src = outside_ip;
+            }
             if let Some(deny) =
-                find_acl_deny(topo, dev.id, &iface, false, sip, dst_ip, "icmp")
+                find_acl_deny(topo, dev.id, &iface, false, flow_src, dst_ip, "icmp")
             {
                 result.message = deny;
                 return result;
@@ -1290,7 +1352,7 @@ pub fn simulate_ping(
             }
             if let Some(od) = topo.device(oid) {
                 if let Some(deny) =
-                    find_acl_deny(topo, oid, &oiface, true, sip, dst_ip, "icmp")
+                    find_acl_deny(topo, oid, &oiface, true, flow_src, dst_ip, "icmp")
                 {
                     result.message = deny;
                     return result;
@@ -1305,7 +1367,7 @@ pub fn simulate_ping(
                     dev: od.id,
                     name: od.name.clone(),
                     ip: Some(dst_ip),
-                    note: format!("получатель ({oiface})"),
+                    note: if iter_nat_note.is_empty() { format!("получатель ({oiface})") } else { format!("получатель ({oiface}) · {iter_nat_note}") },
                 });
                 result.rtt_ms += 1;
                 result.message = format!(
@@ -1374,11 +1436,26 @@ pub fn simulate_ping(
             .clone()
             .or_else(|| dev.local_route(next_hop).map(|(_, i)| i))
             .unwrap_or_default();
-        if let Some(deny) = find_acl_deny(topo, dev.id, &egress, false, sip, dst_ip, "icmp") {
+        let mut iter_nat_note = String::new();
+        if nat_inbound_drop(dev, flow_src, dst_ip, &egress) {
+            result.message = format!(
+                "NAT ({}): входящий пакет {} -> {} отброшен — нет активной сессии трансляции",
+                dev.name, flow_src, dst_ip
+            );
+            return result;
+        }
+        if let Some((outside_ip, desc)) = nat_translate(dev, flow_src, dst_ip, &egress) {
+            if !result.nat.contains(&desc) {
+                result.nat.push(desc.clone());
+            }
+            iter_nat_note = desc;
+            flow_src = outside_ip;
+        }
+        if let Some(deny) = find_acl_deny(topo, dev.id, &egress, false, flow_src, dst_ip, "icmp") {
             result.message = deny;
             return result;
         }
-        match ipsec_check(topo, dev.id, &egress, sip, dst_ip) {
+        match ipsec_check(topo, dev.id, &egress, flow_src, dst_ip) {
             Ok(enc) => {
                 if enc {
                     result.encrypted = true;
@@ -1396,7 +1473,7 @@ pub fn simulate_ping(
             );
             return result;
         };
-        if let Some(deny) = find_acl_deny(topo, next_id, &next_iface, true, sip, dst_ip, "icmp") {
+        if let Some(deny) = find_acl_deny(topo, next_id, &next_iface, true, flow_src, dst_ip, "icmp") {
             result.message = deny;
             return result;
         }
@@ -1417,7 +1494,7 @@ pub fn simulate_ping(
             dev: dev.id,
             name: dev.name.clone(),
             ip: Some(sip),
-            note: format!("-> {next_hop}"),
+            note: if iter_nat_note.is_empty() { format!("-> {next_hop}") } else { format!("-> {next_hop} · {iter_nat_note}") },
         });
         if let Some(path) = l2_path(topo, &l2, current, next_id) {
             for id in path.iter().skip(1) {

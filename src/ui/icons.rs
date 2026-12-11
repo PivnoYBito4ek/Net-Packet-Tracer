@@ -80,7 +80,6 @@ pub fn draw(
         DevKind::IotThermostat => draw_thermostat(painter, rect, c, s),
         DevKind::IotLight => draw_light(painter, rect, c, s),
         DevKind::HomeGateway => draw_gateway(painter, rect, c, s),
-        DevKind::Sumavision => draw_server(painter, rect, c, s),
         DevKind::WifiRouter => draw_ap(painter, rect, c, s),
     }
 }

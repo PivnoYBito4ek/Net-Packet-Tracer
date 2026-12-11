@@ -4,9 +4,7 @@
 pub mod canvas;
 pub mod device;
 pub mod icons;
-pub mod iptv;
 pub mod terminal;
-pub mod video;
 pub mod wifi;
 pub mod theme;
 
@@ -22,7 +20,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "NTS — NetTopologySimulator";
-pub const APP_VERSION: &str = "1.2.0";
+pub const APP_VERSION: &str = "1.3.0";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
@@ -92,6 +90,7 @@ pub struct App {
     pub tool: Tool,
     pub cable: CableType,
     pub pending: Option<Endpoint>,
+    pub iface_picker: Option<DevId>,
     pub zoom: f32,
     pub pan: Vec2,
     pub palette_cat: Category,
@@ -192,6 +191,7 @@ impl App {
             tool: Tool::Select,
             cable: CableType::Straight,
             pending: None,
+            iface_picker: None,
             zoom: 1.0,
             pan: Vec2::new(40.0, 10.0),
             palette_cat: Category::Routers,
@@ -701,8 +701,8 @@ impl App {
         self.log_line("Создана новая топология");
     }
 
-    pub fn load_iptv_demo(&mut self) {
-        self.topo = demo_iptv_topology();
+    pub fn load_nat_demo(&mut self) {
+        self.topo = demo_nat_topology();
         self.file = None;
         self.sessions.clear();
         self.cli_dev = None;
@@ -712,7 +712,7 @@ impl App {
         self.anim = None;
         self.dirty = false;
         self.reset_history();
-        self.log_line("Загружено IPTV-демо: Sumavision + VLAN 100".to_string());
+        self.log_line("Загружено NAT-демо: PAT на Wi-Fi Router".to_string());
     }
 
     pub fn load_wifi_demo(&mut self) {
@@ -1036,6 +1036,7 @@ impl App {
         }
         if esc {
             self.pending = None;
+            self.iface_picker = None;
         }
         if f5 {
             self.load_demo();
@@ -1080,16 +1081,16 @@ impl App {
                             self.load_demo();
                             ui.close_menu();
                         }
-                        if ui.button("IPTV-демо Sumavision").clicked() {
-                            self.load_iptv_demo();
-                            ui.close_menu();
-                        }
                         if ui.button("Wi-Fi-демо: беспроводной маршрутизатор").clicked() {
                             self.load_wifi_demo();
                             ui.close_menu();
                         }
                         if ui.button("Media Bridge: AP-мост").clicked() {
                             self.load_bridge_demo();
+                            ui.close_menu();
+                        }
+                        if ui.button("NAT-демо: PAT на маршрутизаторе").clicked() {
+                            self.load_nat_demo();
                             ui.close_menu();
                         }
                         ui.separator();
@@ -1344,7 +1345,6 @@ impl App {
                             Category::EndDevices => "ПК",
                             Category::Telephony => "Тел.",
                             Category::Iot => "IoT",
-                            Category::Iptv => "IPTV",
                         };
                         ui.selectable_value(&mut self.palette_cat, cat, short);
                     }
@@ -3844,7 +3844,6 @@ fn parse_ip(s: &str) -> Option<Ipv4Addr> {
 }
 
 /// Запись BMP (24 бита) — снимок окна для проверки интерфейса.
-/// Демонстрационная топология IPTV: Sumavision → VLAN 100 → маршрутизатор → ПК.
 /// Демо защищённой беспроводной сети: Wi-Fi Router + сервер + ноутбук/смартфон.
 /// Демо Media Bridge: AP работает клиент-мостом к Wi-Fi Router,
 /// проводной ПК за точкой доступа попадает в LAN маршрутизатора.
@@ -3914,6 +3913,67 @@ pub fn demo_bridge_topology() -> Topology {
     t
 }
 
+/// Демо NAT (PAT): LAN за Wi-Fi Router ходит в «интернет» через один внешний IP,
+/// входящие пакеты снаружи без сессии отбрасываются.
+pub fn demo_nat_topology() -> Topology {
+    let mut t = Topology::empty();
+    t.title = "Демо NAT: PAT на Wi-Fi Router".to_string();
+
+    let inet = t.add_device(DevKind::Server, (430.0, 150.0));
+    let wr = t.add_device(DevKind::WifiRouter, (430.0, 310.0));
+    let pc = t.add_device(DevKind::Pc, (240.0, 480.0));
+    let lap = t.add_device(DevKind::Laptop, (620.0, 480.0));
+
+    let _ = t.connect(
+        Endpoint { dev: inet, port: 0 },
+        Endpoint { dev: wr, port: 0 },
+        CableType::Straight,
+    );
+    let _ = t.connect(
+        Endpoint { dev: wr, port: 1 },
+        Endpoint { dev: pc, port: 0 },
+        CableType::Straight,
+    );
+
+    if let Some(d) = t.device_mut(inet) {
+        d.name = "Internet Server".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(203, 0, 113, 10), 24));
+        d.gateway = Some(Ipv4Addr::new(203, 0, 113, 1));
+        d.server.http.enabled = true;
+    }
+    if let Some(d) = t.device_mut(wr) {
+        d.name = "Wi-Fi Router NAT".to_string();
+        d.ports[0].desc = "WAN outside 203.0.113.1".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(203, 0, 113, 1), 24));
+        d.ensure_vlan(1).ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 50, 1), 24));
+        d.nat.enabled = true;
+        d.nat.inside = "vlan1".to_string();
+        d.nat.outside = "gi1/0/1".to_string();
+        d.wireless.enabled = true;
+        d.wireless.mode = "ap".to_string();
+        d.wireless.ssid = "HomeWiFi".to_string();
+        d.wireless.security = "wpa2".to_string();
+        d.wireless.password = "secret123".to_string();
+        d.wireless.channel = 6;
+    }
+    if let Some(d) = t.device_mut(pc) {
+        d.name = "PC LAN".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 50, 20), 24));
+        d.gateway = Some(Ipv4Addr::new(192, 168, 50, 1));
+    }
+    if let Some(d) = t.device_mut(lap) {
+        d.name = "Laptop Wi-Fi".to_string();
+        let widx = d.ports.iter().position(|p| p.media == PortMedia::Wireless).unwrap();
+        d.ports[widx].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 50, 21), 24));
+        d.gateway = Some(Ipv4Addr::new(192, 168, 50, 1));
+        d.wireless.enabled = true;
+        d.wireless.ssid = "HomeWiFi".to_string();
+        d.wireless.security = "wpa2".to_string();
+        d.wireless.password = "secret123".to_string();
+    }
+    t
+}
+
 pub fn demo_wifi_topology() -> Topology {
     let mut t = Topology::empty();
     t.title = "Демо Wi-Fi: беспроводной маршрутизатор + WPA2".to_string();
@@ -3969,75 +4029,6 @@ pub fn demo_wifi_topology() -> Topology {
             d.wireless.security = "wpa2".to_string();
             d.wireless.password = "secret123".to_string();
         }
-    }
-    t
-}
-
-pub fn demo_iptv_topology() -> Topology {
-    let mut t = Topology::empty();
-    t.title = "Демо IPTV: Sumavision + VLAN 100 + маршрутизация".to_string();
-
-    let head = t.add_device(DevKind::Sumavision, (230.0, 160.0));
-    let sw = t.add_device(DevKind::Mes2408, (230.0, 340.0));
-    let r = t.add_device(DevKind::Esr100, (600.0, 340.0));
-    let pc = t.add_device(DevKind::Pc, (600.0, 520.0));
-
-    let _ = t.connect(
-        Endpoint { dev: head, port: 0 },
-        Endpoint { dev: sw, port: 0 },
-        CableType::Straight,
-    );
-    let _ = t.connect(
-        Endpoint { dev: sw, port: 1 },
-        Endpoint { dev: r, port: 0 },
-        CableType::Straight,
-    );
-    let _ = t.connect(
-        Endpoint { dev: r, port: 1 },
-        Endpoint { dev: pc, port: 0 },
-        CableType::Straight,
-    );
-
-    if let Some(d) = t.device_mut(head) {
-        d.name = "Sumavision 1".to_string();
-        d.ports[0].desc = "IPTV multicast to switch".to_string();
-        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 10, 10, 10), 24));
-        d.gateway = Some(Ipv4Addr::new(10, 10, 10, 1));
-        d.iptv.enabled = true;
-        d.iptv.package = "Базовый HD + RUTUBE".to_string();
-        d.iptv.rutube = true;
-        d.iptv.epg = true;
-        d.iptv.cas = true;
-        d.server.http.enabled = true;
-    }
-    if let Some(d) = t.device_mut(sw) {
-        d.name = "Switch IPTV".to_string();
-        d.ports[0].desc = "Headend".to_string();
-        d.ports[0].mode = PortMode::Access(100);
-        d.ports[1].desc = "Uplink to router".to_string();
-        d.ports[1].mode = PortMode::Access(100);
-        d.vlans.insert(100, Vlan::new(100));
-    }
-    if let Some(d) = t.device_mut(r) {
-        d.name = "Router IPTV".to_string();
-        d.ports[0].desc = "IPTV gateway 10.10.10.0/24".to_string();
-        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 10, 10, 1), 24));
-        d.ports[1].desc = "Client LAN 10.10.20.0/24".to_string();
-        d.ports[1].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 10, 20, 1), 24));
-        d.routes.push(Route::static_route(
-            Ipv4Net::new(Ipv4Addr::new(10, 10, 20, 0), 24),
-            None,
-            Some("gi1/0/2".to_string()),
-        ));
-        d.snmp.enabled = true;
-        d.snmp.location = "IPTV lab".to_string();
-    }
-    if let Some(d) = t.device_mut(pc) {
-        d.name = "PC IPTV".to_string();
-        d.ports[0].desc = "IPTV client".to_string();
-        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 10, 20, 50), 24));
-        d.gateway = Some(Ipv4Addr::new(10, 10, 20, 1));
-        d.dns = Some(Ipv4Addr::new(10, 10, 10, 10));
     }
     t
 }
@@ -4208,64 +4199,6 @@ mod wifi_demo_tests {
     }
 }
 
-#[cfg(test)]
-mod iptv_demo_tests {
-    use super::*;
-
-    #[test]
-    fn demo_iptv_has_sumavision_and_channels() {
-        let t = demo_iptv_topology();
-        let head = t
-            .devices
-            .values()
-            .find(|d| d.kind == DevKind::Sumavision)
-            .expect("Sumavision");
-        assert!(head.iptv.enabled);
-        assert!(head.iptv.channels.len() >= 10);
-        assert!(head.iptv.rutube);
-    }
-
-    #[test]
-    fn iptv_file_load_reaches_headend() {
-        let text = std::fs::read_to_string("demo_iptv.ept").expect("demo_iptv.ept");
-        let t = format::load(&text).expect("load demo_iptv.ept");
-        let head = t.devices.values().find(|d| d.kind == DevKind::Sumavision).unwrap();
-        let pc = t.devices.values().find(|d| d.kind == DevKind::Pc).unwrap();
-        assert!(head.iptv.enabled);
-        let res = engine::simulate_ping(&t, pc.id, engine::server_ip(head).unwrap(), None);
-        assert!(res.success, "ping failed: {}", res.message);
-    }
-
-    #[test]
-    fn iptv_project_roundtrip() {
-        let t = demo_iptv_topology();
-        let text = format::save(&t);
-        let back = format::load(&text).expect("IPTV project load");
-        let head = back
-            .devices
-            .values()
-            .find(|d| d.kind == DevKind::Sumavision)
-            .expect("Sumavision after load");
-        assert!(head.iptv.enabled);
-        assert_eq!(head.iptv.channels.len(), 12);
-        assert!(head.iptv.rutube);
-    }
-
-    #[test]
-    fn demo_iptv_client_reaches_headend() {
-        let t = demo_iptv_topology();
-        let head = t
-            .devices
-            .values()
-            .find(|d| d.kind == DevKind::Sumavision)
-            .unwrap();
-        let pc = t.devices.values().find(|d| d.kind == DevKind::Pc).unwrap();
-        let head_ip = engine::server_ip(head).unwrap();
-        let res = engine::simulate_ping(&t, pc.id, head_ip, None);
-        assert!(res.success, "ping: {}", res.message);
-    }
-}
-
 #[cfg(windows)]
 struct ParentWin(usize);
 
@@ -4299,5 +4232,96 @@ impl raw_window_handle::HasDisplayHandle for ParentWin {
                 ),
             )
         })
+    }
+}
+
+
+#[cfg(test)]
+mod nat_bridge_tests {
+    use super::*;
+
+    fn by_name(t: &Topology, name: &str) -> DevId {
+        t.devices.values().find(|d| d.name == name).unwrap().id
+    }
+
+    #[test]
+    fn nat_outbound_pat_and_inbound_drop() {
+        let t = demo_nat_topology();
+        let pc = by_name(&t, "PC LAN");
+        let inet_ip = Ipv4Addr::new(203, 0, 113, 10);
+        let out = engine::simulate_ping(&t, pc, inet_ip, None);
+        assert!(out.success, "{}", out.message);
+        let joined = out.nat.join(" ");
+        assert!(joined.contains("NAT PAT 192.168.50.20"), "{joined}");
+        assert!(joined.contains("203.0.113.1"), "{joined}");
+
+        let inet = by_name(&t, "Internet Server");
+        let inbound = engine::simulate_ping(&t, inet, Ipv4Addr::new(192, 168, 50, 21), None);
+        assert!(!inbound.success, "NAT должен отбросить входящий без сессии");
+        assert!(inbound.message.contains("NAT"), "{}", inbound.message);
+    }
+
+    #[test]
+    fn nat_disabled_allows_inbound() {
+        let mut t = demo_nat_topology();
+        for d in t.devices.values_mut() {
+            d.nat.enabled = false;
+        }
+        let inet = by_name(&t, "Internet Server");
+        let r = engine::simulate_ping(&t, inet, Ipv4Addr::new(192, 168, 50, 20), None);
+        assert!(r.success, "без NAT маршрутизация проходит: {}", r.message);
+    }
+
+    #[test]
+    fn wifi_router_as_media_bridge() {
+        let mut t = Topology::empty();
+        let up = t.add_device(DevKind::WifiRouter, (300.0, 220.0));
+        let down = t.add_device(DevKind::WifiRouter, (650.0, 220.0));
+        let srv = t.add_device(DevKind::Server, (300.0, 430.0));
+        let pc = t.add_device(DevKind::Pc, (650.0, 430.0));
+        let _ = t.connect(Endpoint { dev: up, port: 1 }, Endpoint { dev: srv, port: 0 }, CableType::Straight);
+        let _ = t.connect(Endpoint { dev: down, port: 1 }, Endpoint { dev: pc, port: 0 }, CableType::Straight);
+        if let Some(d) = t.device_mut(up) {
+            d.name = "Wi-Fi Router Up".to_string();
+            d.ensure_vlan(1).ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 60, 1), 24));
+            d.wireless.enabled = true;
+            d.wireless.mode = "ap".to_string();
+            d.wireless.ssid = "HomeWiFi".to_string();
+            d.wireless.security = "wpa2".to_string();
+            d.wireless.password = "secret123".to_string();
+        }
+        if let Some(d) = t.device_mut(down) {
+            d.name = "Wi-Fi Router Bridge".to_string();
+            d.wireless.enabled = true;
+            d.wireless.mode = "client-bridge".to_string();
+            d.wireless.ssid = "HomeWiFi".to_string();
+            d.wireless.security = "wpa2".to_string();
+            d.wireless.password = "secret123".to_string();
+        }
+        if let Some(d) = t.device_mut(srv) {
+            d.name = "Server LAN".to_string();
+            d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 60, 10), 24));
+            d.gateway = Some(Ipv4Addr::new(192, 168, 60, 1));
+        }
+        if let Some(d) = t.device_mut(pc) {
+            d.name = "PC behind bridge".to_string();
+            d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 60, 20), 24));
+            d.gateway = Some(Ipv4Addr::new(192, 168, 60, 1));
+        }
+        let peer = engine::wireless_peer(&t, down).expect("wifi router bridge association");
+        assert_eq!(peer.ap, up);
+        let r = engine::simulate_ping(&t, pc, Ipv4Addr::new(192, 168, 60, 10), None);
+        assert!(r.success, "PC за Wi-Fi Router Media Bridge: {}", r.message);
+    }
+
+    #[test]
+    fn nat_project_roundtrip() {
+        let t = demo_nat_topology();
+        let text = format::save(&t);
+        let back = format::load(&text).expect("nat load");
+        let wr = back.devices.values().find(|d| d.kind == DevKind::WifiRouter).unwrap();
+        assert!(wr.nat.enabled);
+        assert_eq!(wr.nat.inside, "vlan1");
+        assert_eq!(wr.nat.outside, "gi1/0/1");
     }
 }

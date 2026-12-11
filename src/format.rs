@@ -444,27 +444,14 @@ pub fn save(topo: &Topology) -> String {
                 if d.server.iot.remote_api { 1 } else { 0 }
             ));
         }
-        if d.kind == DevKind::Sumavision {
+        if d.nat.enabled || !d.nat.inside.is_empty() || !d.nat.outside.is_empty() {
             out.push_str(&format!(
-                "IPTV|{}|{}|{}|{}|{}|{}\n",
+                "NAT|{}|{}|{}|{}\n",
                 d.id,
-                if d.iptv.enabled { 1 } else { 0 },
-                if d.iptv.rutube { 1 } else { 0 },
-                if d.iptv.epg { 1 } else { 0 },
-                if d.iptv.cas { 1 } else { 0 },
-                enc2(&d.iptv.package)
+                if d.nat.enabled { 1 } else { 0 },
+                enc2(&d.nat.inside),
+                enc2(&d.nat.outside)
             ));
-            for c in &d.iptv.channels {
-                out.push_str(&format!(
-                    "IPTVC|{}|{}|{}|{}|{}|{}\n",
-                    d.id,
-                    c.number,
-                    if c.enabled { 1 } else { 0 },
-                    enc2(&c.name),
-                    enc2(&c.group),
-                    enc2(&c.multicast)
-                ));
-            }
         }
         if d.kind.has_wireless() {
             out.push_str(&format!(
@@ -761,27 +748,12 @@ pub fn load(text: &str) -> Result<Topology, String> {
                     }
                 }
             }
-            "IPTV" => {
+            "NAT" => {
                 let dev_id: DevId = f[1].parse().unwrap_or(0);
                 if let Some(dev) = topo.devices.get_mut(&dev_id) {
-                    dev.iptv.enabled = f[2] == "1";
-                    dev.iptv.rutube = f[3] == "1";
-                    dev.iptv.epg = f[4] == "1";
-                    dev.iptv.cas = f[5] == "1";
-                    dev.iptv.package = dec2(f[6]);
-                    dev.iptv.channels.clear();
-                }
-            }
-            "IPTVC" => {
-                let dev_id: DevId = f[1].parse().unwrap_or(0);
-                if let Some(dev) = topo.devices.get_mut(&dev_id) {
-                    dev.iptv.channels.push(IptvChannel {
-                        number: f[2].parse().unwrap_or(0),
-                        enabled: f[3] == "1",
-                        name: dec2(f[4]),
-                        group: dec2(f[5]),
-                        multicast: dec2(f[6]),
-                    });
+                    dev.nat.enabled = f[2] == "1";
+                    dev.nat.inside = dec2(f[3]);
+                    dev.nat.outside = dec2(f[4]);
                 }
             }
             "WIFI" => {

@@ -101,6 +101,10 @@ pub static SPECS: &[CmdSpec] = &[
     c!("show_trunk", &["show", "interfaces", "trunk"], "", "Состояние trunk-портов", PRIV),
     c!("show_poe", &["show", "poe"], "", "Состояние PoE (для PoE-коммутаторов)", PRIV),
     c!("show_wireless", &["show", "wireless"], "", "Беспроводной интерфейс и безопасность", PRIV),
+    c!("show_nat", &["show", "ip", "nat"], "", "Конфигурация NAT и трансляции PAT", PRIV),
+    c!("nat_inside", &["ip", "nat", "inside"], "IFACE", "Внутренний интерфейс NAT", &[Mode::Config, Mode::Iface]),
+    c!("nat_outside", &["ip", "nat", "outside"], "IFACE", "Внешний интерфейс NAT", &[Mode::Config, Mode::Iface]),
+    c!("nat_enable", &["ip", "nat", "enable"], "", "Включить NAT (PAT)", CONFIG),
     c!("wifi_ssid", &["wireless", "ssid"], "STR", "SSID точки доступа или целевой сети", CONFIG),
     c!("wifi_security", &["wireless", "security"], "STR", "Режим защиты: open | wpa2 | wpa3", CONFIG),
     c!("wifi_password", &["wireless", "password"], "STR", "Пароль WPA2/WPA3", CONFIG),
@@ -451,6 +455,18 @@ impl CliSession {
             "wifi_security" => self.wifi_set_security(topo, dev_id, args),
             "wifi_password" => self.wifi_set_password(topo, dev_id, args),
             "wifi_channel" => self.wifi_set_channel(topo, dev_id, args),
+            "show_nat" => {
+                let text = show_nat(topo, dev_id);
+                self.push(LineKind::Normal, text);
+            }
+            "nat_inside" => self.nat_set_inside(topo, dev_id, args),
+            "nat_outside" => self.nat_set_outside(topo, dev_id, args),
+            "nat_enable" => {
+                if let Some(d) = topo.device_mut(dev_id) {
+                    d.nat.enabled = true;
+                }
+                self.ok("NAT включён");
+            }
             "wifi_mode" => self.wifi_set_mode(topo, dev_id, args),
             "wifi_enable" => self.wifi_set_enabled(topo, dev_id, true),
             "wifi_disable" => self.wifi_set_enabled(topo, dev_id, false),
@@ -1930,6 +1946,38 @@ impl CliSession {
         self.ok(if mode == "client-bridge" { "Media Bridge включён: устройство — клиент-мост к вышестоящей сети" } else { "Режим точки доступа" });
     }
 
+    fn nat_set_inside(&mut self, topo: &mut Topology, dev_id: DevId, args: &[String]) {
+        let iface = if self.mode == Mode::Iface {
+            self.ctx_iface.clone().unwrap_or_default()
+        } else {
+            args.first().cloned().unwrap_or_default()
+        };
+        if iface.is_empty() {
+            self.err("Укажите внутренний интерфейс");
+            return;
+        }
+        if let Some(d) = topo.device_mut(dev_id) {
+            d.nat.inside = iface.clone();
+        }
+        self.ok(&format!("NAT inside: {iface}"));
+    }
+
+    fn nat_set_outside(&mut self, topo: &mut Topology, dev_id: DevId, args: &[String]) {
+        let iface = if self.mode == Mode::Iface {
+            self.ctx_iface.clone().unwrap_or_default()
+        } else {
+            args.first().cloned().unwrap_or_default()
+        };
+        if iface.is_empty() {
+            self.err("Укажите внешний интерфейс");
+            return;
+        }
+        if let Some(d) = topo.device_mut(dev_id) {
+            d.nat.outside = iface.clone();
+        }
+        self.ok(&format!("NAT outside: {iface}"));
+    }
+
     fn cm_set_psk(&mut self, topo: &mut Topology, args: &[String]) {
         let Some(key) = args.first() else {
             self.err("Укажите pre-shared key");
@@ -3247,6 +3295,23 @@ pub fn show_system(topo: &Topology, dev: DevId) -> String {
     )
 }
 
+pub fn show_nat(topo: &Topology, dev_id: DevId) -> String {
+    let Some(d) = topo.device(dev_id) else {
+        return String::new();
+    };
+    if !d.nat.enabled && d.nat.inside.is_empty() && d.nat.outside.is_empty() {
+        return format!("NAT на {} не настроен\n", d.name);
+    }
+    let mut s = format!(
+        "NAT (PAT): {}\n  Inside: {}\n  Outside: {}\n",
+        if d.nat.enabled { "enabled" } else { "disabled" },
+        if d.nat.inside.is_empty() { "—" } else { &d.nat.inside },
+        if d.nat.outside.is_empty() { "—" } else { &d.nat.outside }
+    );
+    s.push_str("Активные трансляции появятся в PDU после ping из локальной сети.\n");
+    s
+}
+
 pub fn show_wireless(topo: &Topology, dev_id: DevId) -> String {
     let Some(d) = topo.device(dev_id) else {
         return String::new();
@@ -3524,6 +3589,24 @@ mod tests {
         assert!(text.contains("switchport mode access|trunk"), "{text}");
         assert!(text.contains("switchport access vlan <vlan-id>"), "{text}");
         assert!(text.contains("show interfaces trunk"), "{text}");
+    }
+
+    #[test]
+    fn nat_cli_commands() {
+        let mut t = crate::ui::demo_nat_topology();
+        let wr = t.devices.values().find(|d| d.kind == DevKind::WifiRouter).unwrap().id;
+        let mut s = CliSession::new(&t, wr);
+        s.execute(&mut t, "enable");
+        s.execute(&mut t, "configure terminal");
+        s.execute(&mut t, "ip nat inside vlan1");
+        s.execute(&mut t, "ip nat outside gi1/0/1");
+        s.execute(&mut t, "ip nat enable");
+        s.execute(&mut t, "end");
+        s.execute(&mut t, "show ip nat");
+        let text = output_text(&s);
+        assert!(text.contains("PAT"), "{text}");
+        assert!(text.contains("vlan1"), "{text}");
+        assert!(t.device(wr).unwrap().nat.enabled);
     }
 
     #[test]

@@ -21,8 +21,8 @@ use std::path::PathBuf;
 fn main() -> eframe::Result {
     let mut shot: Option<PathBuf> = None;
     let mut save_demo: Option<PathBuf> = None;
-    let mut save_iptv_demo: Option<PathBuf> = None;
     let mut save_wifi_demo: Option<PathBuf> = None;
+    let mut save_nat_demo: Option<PathBuf> = None;
     let mut save_bridge_demo: Option<PathBuf> = None;
     let mut open: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
@@ -31,12 +31,12 @@ fn main() -> eframe::Result {
             shot = args.next().map(PathBuf::from);
         } else if a == "--save-demo" {
             save_demo = args.next().map(PathBuf::from);
-        } else if a == "--save-iptv-demo" {
-            save_iptv_demo = args.next().map(PathBuf::from);
         } else if a == "--save-wifi-demo" {
             save_wifi_demo = args.next().map(PathBuf::from);
         } else if a == "--save-bridge-demo" {
             save_bridge_demo = args.next().map(PathBuf::from);
+        } else if a == "--save-nat-demo" {
+            save_nat_demo = args.next().map(PathBuf::from);
         } else if a == "--open" {
             open = args.next().map(PathBuf::from);
         } else if a.to_ascii_lowercase().ends_with(".ept") {
@@ -54,21 +54,21 @@ fn main() -> eframe::Result {
         println!("Сохранено: {}", path.display());
         return Ok(());
     }
-    if let Some(path) = save_wifi_demo {
-        let topo = ui::demo_wifi_topology();
+    if let Some(path) = save_nat_demo {
+        let topo = ui::demo_nat_topology();
         let text = format::save(&topo);
         if let Err(e) = std::fs::write(&path, text) {
-            eprintln!("Не удалось сохранить Wi-Fi демо: {e}");
+            eprintln!("Не удалось сохранить NAT демо: {e}");
             std::process::exit(1);
         }
         println!("Сохранено: {}", path.display());
         return Ok(());
     }
-    if let Some(path) = save_iptv_demo {
-        let topo = ui::demo_iptv_topology();
+    if let Some(path) = save_wifi_demo {
+        let topo = ui::demo_wifi_topology();
         let text = format::save(&topo);
         if let Err(e) = std::fs::write(&path, text) {
-            eprintln!("Не удалось сохранить демо IPTV: {e}");
+            eprintln!("Не удалось сохранить Wi-Fi демо: {e}");
             std::process::exit(1);
         }
         println!("Сохранено: {}", path.display());

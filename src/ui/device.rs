@@ -16,7 +16,6 @@ pub enum DesktopApp {
     Email,
     Tftp,
     Cli,
-    Iptv,
     Wifi,
 }
 
@@ -71,16 +70,6 @@ pub struct DeviceUi {
     pub route_via: String,
     pub new_vlan: String,
     pub mgmt_vlan: String,
-    pub iptv_section: u8,
-    pub iptv_channel: usize,
-    pub iptv_rutube: usize,
-    pub iptv_playing: bool,
-    pub iptv_volume: f32,
-    pub iptv_progress: f32,
-    pub iptv_anim: f32,
-    pub iptv_shift: u32,
-    pub video: Option<super::video::MediaPlayer>,
-    pub iptv_source: String,
 }
 
 impl DeviceUi {
@@ -189,16 +178,6 @@ impl DeviceUi {
             route_via: String::new(),
             new_vlan: "100".to_string(),
             mgmt_vlan: "1".to_string(),
-            iptv_section: 0,
-            iptv_channel: 0,
-            iptv_rutube: 0,
-            iptv_playing: true,
-            iptv_volume: 0.7,
-            iptv_progress: 0.0,
-            iptv_anim: 0.0,
-            iptv_shift: 0,
-            video: None,
-            iptv_source: String::new(),
         }
     }
 }
@@ -220,12 +199,10 @@ fn mask_to_prefix(s: &str) -> Option<u8> {
 }
 
 fn tabs_for(kind: DevKind) -> Vec<&'static str> {
-    if kind == DevKind::Sumavision {
-        vec!["Physical", "Config", "IPTV", "Services", "Desktop", "Attributes"]
-    } else if matches!(kind, DevKind::Wep2ac | DevKind::Wep3ax | DevKind::Wep2acSmart | DevKind::WifiRouter) {
-        vec!["Physical", "Config", "Wi-Fi", "CLI", "Attributes"]
+    if matches!(kind, DevKind::Wep2ac | DevKind::Wep3ax | DevKind::Wep2acSmart | DevKind::WifiRouter) {
+        vec!["Physical", "Config", "Wi-Fi", "NAT", "CLI", "Attributes"]
     } else if kind == DevKind::Pc || kind == DevKind::Laptop {
-        let mut v = vec!["Physical", "Config", "Desktop", "IPTV"];
+        let mut v = vec!["Physical", "Config", "Desktop"];
         if kind == DevKind::Laptop { v.push("Wi-Fi"); }
         v.push("Attributes");
         v
@@ -235,7 +212,7 @@ fn tabs_for(kind: DevKind) -> Vec<&'static str> {
         || kind.is_switch()
         || kind.category() == Category::Wireless
     {
-        vec!["Physical", "Config", "CLI", "Attributes"]
+        vec!["Physical", "Config", "NAT", "CLI", "Attributes"]
     } else if kind.is_phone() || kind.is_pbx() {
         vec!["Physical", "Config", "GUI", "Call Manager"]
     } else if kind.is_iot_gateway() {
@@ -301,8 +278,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         "Desktop" => desktop(app, &mut st, ui, id),
                         "Services" => services(app, &mut st, ui, id),
                         "CLI" => cli_tab(app, ui, id),
-                        "IPTV" => super::iptv::tab(app, &mut st, ui, id),
                         "Wi-Fi" => super::wifi::tab(app, &mut st, ui, id),
+                        "NAT" => nat_tab(app, &mut st, ui, id),
                         "Attributes" => attributes(app, ui, id),
                         "IoT" => iot_gateway_tab(app, &mut st, ui, id),
                         "GUI" => phone_gui(app, &mut st, ui, id),
@@ -509,7 +486,6 @@ fn desktop(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {
                 vec![
                     (">_", "Командная строка", DesktopApp::Cli),
                     ("www", "Браузер", DesktopApp::Browser),
-                    ("TV", "IPTV", DesktopApp::Iptv),
                     ("Wi-Fi", "Wi-Fi", DesktopApp::Wifi),
                     ("IP", "IP-конфигурация", DesktopApp::IpConfig),
                     ("@", "Почта", DesktopApp::Email),
@@ -532,13 +508,6 @@ fn desktop(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {
                             match *app_kind {
                                 DesktopApp::Cli => {
                                     app.cli_window = Some(id);
-                                }
-                                DesktopApp::Iptv => {
-                                    st.tab = tabs_for(d.kind)
-                                        .iter()
-                                        .position(|t| *t == "IPTV")
-                                        .unwrap_or(0);
-                                    st.desk = DesktopApp::Menu;
                                 }
                                 DesktopApp::Wifi => {
                                     st.tab = tabs_for(d.kind)
@@ -610,13 +579,6 @@ fn desktop(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {
             st.tab = tabs_for(d.kind)
                 .iter()
                 .position(|t| *t == "Wi-Fi")
-                .unwrap_or(0);
-            st.desk = DesktopApp::Menu;
-        }
-        DesktopApp::Iptv => {
-            st.tab = tabs_for(d.kind)
-                .iter()
-                .position(|t| *t == "IPTV")
                 .unwrap_or(0);
             st.desk = DesktopApp::Menu;
         }
@@ -814,6 +776,75 @@ fn tftp_app(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {
         }
     });
     ui.add(TextEdit::multiline(&mut st.tftp_body).desired_width(f32::INFINITY).desired_rows(5));
+}
+
+fn nat_tab(app: &mut App, _st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {
+    let Some(dev) = app.topo.device(id).cloned() else {
+        return;
+    };
+    if !(dev.kind.is_router() || dev.kind.is_wireless_router()) {
+        ui.label("NAT настраивается на маршрутизаторе.");
+        return;
+    }
+    let mut cfg = dev.nat.clone();
+    ui.label(RichText::new("NAT (PAT)").size(17.0).strong());
+    ui.label(
+        RichText::new("Внутренние адреса заменяются на внешний IP исходящего интерфейса с портом трансляции. Ответ возвращается по таблице сессий, входящие пакеты без сессии отбрасываются.")
+            .small()
+            .color(theme::muted()),
+    );
+    ui.separator();
+    ui.checkbox(&mut cfg.enabled, "NAT включён (PAT с перегрузкой по портам)");
+
+    let mut ifaces: Vec<String> = dev.ports.iter().map(|p| p.name.clone()).collect();
+    for v in dev.vlans.keys() {
+        ifaces.push(format!("vlan{v}"));
+    }
+    ui.label(RichText::new("Внутренний интерфейс (inside):").small().strong());
+    egui::ScrollArea::vertical()
+        .id_salt(("nat_inside_list", id))
+        .max_height(90.0)
+        .show(ui, |ui| {
+            for name in &ifaces {
+                if ui.selectable_label(cfg.inside == *name, name).clicked() {
+                    cfg.inside = name.clone();
+                }
+            }
+        });
+    ui.label(RichText::new("Внешний интерфейс (outside):").small().strong());
+    egui::ScrollArea::vertical()
+        .id_salt(("nat_outside_list", id))
+        .max_height(90.0)
+        .show(ui, |ui| {
+            for name in &ifaces {
+                if ui.selectable_label(cfg.outside == *name, name).clicked() {
+                    cfg.outside = name.clone();
+                }
+            }
+        });
+
+    ui.separator();
+    let inside_ip = if cfg.inside.is_empty() {
+        "—".to_string()
+    } else {
+        dev.iface_ip(&cfg.inside).map(|n| n.to_string()).unwrap_or_else(|| "IP не назначен".to_string())
+    };
+    let outside_ip = if cfg.outside.is_empty() {
+        "—".to_string()
+    } else {
+        dev.iface_ip(&cfg.outside).map(|n| n.addr.to_string()).unwrap_or_else(|| "IP не назначен".to_string())
+    };
+    ui.label(format!("Inside: {} ({inside_ip})", if cfg.inside.is_empty() { "не выбран" } else { &cfg.inside }));
+    ui.label(format!("Outside: {} ({outside_ip})", if cfg.outside.is_empty() { "не выбран" } else { &cfg.outside }));
+    ui.label(
+        RichText::new("Проверка: ping с клиента LAN на сервер снаружи — в PDU появится строка NAT PAT с портом; ping снаружи на LAN-адрес будет отброшен.")
+            .small()
+            .color(theme::muted()),
+    );
+
+    if let Some(d) = app.topo.device_mut(id) {
+        d.nat = cfg;
+    }
 }
 
 fn services(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {

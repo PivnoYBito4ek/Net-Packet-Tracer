@@ -156,6 +156,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     // ----- анимация пакета -----
     draw_anim(app, &painter, rect);
 
+    // ----- выбор интерфейса (диалог как в примере INT-TAKE) -----
+    draw_iface_picker(app, ui);
+
     // ----- подсказка на пустом поле -----
     if app.topo.devices.is_empty() {
         painter.text(
@@ -913,59 +916,157 @@ fn draw_anim(app: &App, painter: &egui::Painter, rect: Rect) {
 }
 
 fn handle_connect_click(app: &mut App, pos: Pos2) {
+    // Подключение только через диалог выбора интерфейса: клик по устройству
+    // открывает список его портов. Точки портов на канвасе больше не участвуют
+    // в соединении (остаются индикаторами состояния).
     let Some(dev_id) = hit_device(app, pos) else {
         app.pending = None;
+        app.iface_picker = None;
         return;
     };
-    let port = hit_port(app, pos).map(|(_, p)| p).or_else(|| {
-        // первый свободный порт с подходящей средой
-        let dev = app.topo.device(dev_id)?;
-        let need_fiber = app.cable == CableType::Fiber;
-        dev.ports.iter().enumerate().position(|(i, p)| {
-            app.topo.port_is_free(dev_id, i)
-                && p.enabled
-                && (if need_fiber {
-                    p.media == PortMedia::Fiber
-                } else {
-                    p.media != PortMedia::Fiber
-                })
-        })
-    });
-    let Some(port) = port else {
-        app.log_line("Нет свободных портов с подходящей средой");
+    app.iface_picker = Some(dev_id);
+    app.select(Some(dev_id));
+}
+
+fn draw_iface_picker(app: &mut App, ui: &mut Ui) {
+    let Some(dev_id) = app.iface_picker else {
         return;
     };
-    if let Some(pending) = app.pending {
-        if pending.dev == dev_id {
-            app.pending = None;
-            app.status = "Соединение отменено".to_string();
-            return;
-        }
-        match app.topo.connect(pending, Endpoint { dev: dev_id, port }, app.cable) {
-            Ok(id) => {
-                app.dirty = true;
-                app.selected_link = Some(id);
-                app.pending = None;
-                let a = app
-                    .topo
-                    .device(pending.dev)
-                    .map(|d| d.name.clone())
-                    .unwrap_or_default();
-                let b = app
-                    .topo
-                    .device(dev_id)
-                    .map(|d| d.name.clone())
-                    .unwrap_or_default();
-                app.log_line(format!("Соединено: {a} ↔ {b}"));
+    if app.tool != Tool::Connect {
+        app.iface_picker = None;
+        return;
+    }
+    let Some(dev) = app.topo.device(dev_id).cloned() else {
+        app.iface_picker = None;
+        return;
+    };
+    let mut chosen: Option<usize> = None;
+    let mut cancel = false;
+    egui::Window::new(format!("Выбор интерфейса — {}", dev.name))
+        .id(egui::Id::new(("iface_picker", dev_id)))
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .collapsible(false)
+        .resizable(false)
+        .show(ui.ctx(), |ui| {
+            ui.horizontal(|ui| {
+                // Левая колонка: устройство (как на примере INT-TAKE).
+                ui.vertical(|ui| {
+                    ui.set_width(150.0);
+                    ui.label(RichText::new(&dev.name).strong().size(16.0));
+                    ui.label(RichText::new(dev.model()).small().color(theme::muted()));
+                    ui.label(RichText::new(dev.kind.title_ru()).small().color(theme::muted()));
+                    ui.separator();
+                    ui.label(format!("Портов: {}", dev.ports.len()));
+                    match app.pending {
+                        None => {
+                            ui.label(RichText::new("Первый интерфейс").small().color(theme::accent()));
+                        }
+                        Some(ep) if ep.dev == dev_id => {
+                            ui.label(RichText::new("Повторный клик отменит соединение").small().color(theme::err()));
+                        }
+                        Some(_) => {
+                            ui.label(RichText::new("Второй интерфейс").small().color(theme::accent()));
+                        }
+                    }
+                });
+                ui.separator();
+                // Правая колонка: список интерфейсов.
+                ui.vertical(|ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("iface_picker_list", dev_id))
+                        .max_height(260.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (i, p) in dev.ports.iter().enumerate() {
+                                let free = app.topo.port_is_free(dev_id, i);
+                                let media_ok = match app.cable {
+                                    CableType::Fiber => p.media == PortMedia::Fiber,
+                                    _ => p.media != PortMedia::Fiber,
+                                };
+                                let can_use = free && p.enabled && media_ok;
+                                let media_ru = match p.media {
+                                    PortMedia::Copper => "медь",
+                                    PortMedia::Fiber => "оптика",
+                                    PortMedia::Wireless => "Wi-Fi",
+                                };
+                                let status = if !p.enabled {
+                                    "выключен"
+                                } else if !free {
+                                    "занят"
+                                } else if !media_ok {
+                                    "не подходит для кабеля"
+                                } else {
+                                    "свободен"
+                                };
+                                let ip = p.ip.map(|n| n.to_string()).unwrap_or_default();
+                                let label = format!(
+                                    "{} · {}{}{}",
+                                    p.name,
+                                    media_ru,
+                                    status,
+                                    if ip.is_empty() { String::new() } else { format!(" · {ip}") }
+                                );
+                                if ui
+                                    .add_enabled(can_use, egui::Button::new(RichText::new(label).monospace()))
+                                    .clicked()
+                                {
+                                    chosen = Some(i);
+                                }
+                                if !p.desc.is_empty() {
+                                    ui.label(RichText::new(&p.desc).small().color(theme::muted()));
+                                }
+                            }
+                        });
+                });
+            });
+            ui.separator();
+            if ui.button("Отмена").clicked() {
+                cancel = true;
             }
-            Err(e) => {
-                app.log_line(format!("Ошибка соединения: {e}"));
+        });
+
+    if cancel {
+        app.iface_picker = None;
+        app.pending = None;
+        app.status = "Соединение отменено".to_string();
+        return;
+    }
+    if let Some(port) = chosen {
+        app.iface_picker = None;
+        match app.pending {
+            None => {
+                app.pending = Some(Endpoint { dev: dev_id, port });
+                app.status = "Выберите второе устройство (Esc — отмена)".to_string();
+            }
+            Some(pending) if pending.dev == dev_id => {
                 app.pending = None;
+                app.status = "Соединение отменено".to_string();
+            }
+            Some(pending) => {
+                match app.topo.connect(pending, Endpoint { dev: dev_id, port }, app.cable) {
+                    Ok(id) => {
+                        app.dirty = true;
+                        app.selected_link = Some(id);
+                        app.pending = None;
+                        let a = app
+                            .topo
+                            .device(pending.dev)
+                            .map(|d| d.name.clone())
+                            .unwrap_or_default();
+                        let b = app
+                            .topo
+                            .device(dev_id)
+                            .map(|d| d.name.clone())
+                            .unwrap_or_default();
+                        app.log_line(format!("Соединено: {a} ↔ {b}"));
+                    }
+                    Err(e) => {
+                        app.log_line(format!("Ошибка соединения: {e}"));
+                        app.pending = None;
+                    }
+                }
             }
         }
-    } else {
-        app.pending = Some(Endpoint { dev: dev_id, port });
-        app.status = "Выберите второе устройство (Esc — отмена)".to_string();
     }
 }
 
@@ -1038,20 +1139,4 @@ pub fn port_world(d: &Device, idx: usize) -> (f32, f32) {
 fn port_screen(app: &App, rect: Rect, d: &Device, idx: usize) -> Pos2 {
     w2s(app, rect, port_world(d, idx))
 }
-
-fn hit_port(app: &App, pos: Pos2) -> Option<(DevId, usize)> {
-    let rect = app.canvas_rect;
-    let mut best: Option<(DevId, usize, f32)> = None;
-    for d in app.topo.devices.values() {
-        for i in 0..d.ports.len() {
-            let pp = port_screen(app, rect, d, i);
-            let dist = pp.distance(pos);
-            if dist < 9.0 && best.map(|(_, _, bd)| dist < bd).unwrap_or(true) {
-                best = Some((d.id, i, dist));
-            }
-        }
-    }
-    best.map(|(d, p, _)| (d, p))
-}
-
 
