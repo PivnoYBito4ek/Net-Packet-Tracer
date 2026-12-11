@@ -73,7 +73,7 @@ jobs:
       - name: Build RPM
         run: |
           set -euo pipefail
-          git archive --prefix=Net-Packet-Tracer-1.2.0/ -o /tmp/Net-Packet-Tracer-1.2.0.tar.gz HEAD
+          tar --exclude=.git --exclude=target -czf /tmp/Net-Packet-Tracer-1.2.0.tar.gz --transform 's,^,Net-Packet-Tracer-1.2.0/,' .
           mkdir -p "$HOME/rpmbuild/SOURCES" "$HOME/rpmbuild/SPECS" "$HOME/rpmbuild/BUILD" "$HOME/rpmbuild/RPMS"
           cp /tmp/Net-Packet-Tracer-1.2.0.tar.gz "$HOME/rpmbuild/SOURCES/"
           cp packaging/nts.spec "$HOME/rpmbuild/SPECS/"
