@@ -88,13 +88,34 @@ impl Default for Settings {
 }
 
 fn config_path() -> PathBuf {
+    #[cfg(windows)]
     if let Ok(appdata) = std::env::var("APPDATA") {
-        PathBuf::from(appdata).join("NTS").join("settings.ini")
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join("nts_settings.ini")
+        return PathBuf::from(appdata).join("NTS").join("settings.ini");
     }
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                let p = PathBuf::from(xdg).join("nts").join("settings.ini");
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                return p;
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                let p = PathBuf::from(home).join(".config").join("nts").join("settings.ini");
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                return p;
+            }
+        }
+    }
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("nts_settings.ini")
 }
 
 impl Settings {

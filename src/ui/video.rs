@@ -8,8 +8,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use egui::{ColorImage, TextureHandle, TextureOptions};
+#[cfg(windows)]
 use windows::core::{Interface, HSTRING, PCWSTR};
+#[cfg(windows)]
 use windows::Win32::Media::MediaFoundation::*;
+#[cfg(windows)]
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
 pub struct Frame {
@@ -131,9 +134,21 @@ pub fn demo_video() -> String {
     path.to_string_lossy().to_string()
 }
 
+#[cfg(not(windows))]
+fn decode_loop(
+    _source: &str,
+    _tx: std::sync::mpsc::SyncSender<Frame>,
+    _stop: Arc<AtomicBool>,
+    _paused: Arc<AtomicBool>,
+    _frames: Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<(), String> {
+    Err("Видео недоступно на этой платформе: декодер Media Foundation работает только в Windows".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
+    #[cfg(windows)]
     #[test]
     fn demo_video_decodes() {
         let src = super::demo_video();
@@ -161,6 +176,7 @@ mod tests {
     }
 }
 
+#[cfg(windows)]
 fn decode_loop(
     source: &str,
     tx: std::sync::mpsc::SyncSender<Frame>,

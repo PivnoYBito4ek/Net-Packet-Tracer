@@ -2034,7 +2034,7 @@ impl App {
                     _ => "IoT",
                 };
                 ui.label(format!("Тип: {what}"));
-                ui.label("Протоколы: MQTT · HTTP · CoAP (учебная модель)");
+                ui.label("Протоколы: MQTT · HTTP · CoAP");
                 if !dev.program.is_empty() {
                     ui.label(
                         RichText::new("Есть программа устройства")
@@ -3230,7 +3230,7 @@ impl App {
                 ui.label(format!("Версия {APP_VERSION} · Rust + egui"));
                 ui.add_space(6.0);
                 ui.label(
-                    "Учебный эмулятор сетей: маршрутизаторы Router 5p…16p, коммутаторы Switch 8p…24p, точки доступа AP Wi-Fi, ПК, серверы и IoT.",
+                    "Альтернатива Cisco Packet Tracer с открытым кодом: маршрутизаторы, коммутаторы, точки доступа AP Wi-Fi, ПК, серверы и IoT. Проект развивается и пока не является полной заменой.",
                 );
                 ui.add_space(6.0);
                 ui.label(RichText::new("Возможности:").strong());
