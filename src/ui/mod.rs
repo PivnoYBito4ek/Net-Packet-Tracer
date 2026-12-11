@@ -162,6 +162,7 @@ pub struct App {
     pub shot_wait: f32,
     pub file_rx: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
     pub file_kind: u8,
+    pub window_hwnd: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -262,12 +263,23 @@ impl App {
             shot_wait: 0.0,
             file_rx: None,
             file_kind: 0,
+            window_hwnd: 0,
         };
         app.ping_src = app.topo.devices.keys().next().copied();
         if let Some(path) = open {
             app.open_path(path);
         }
         app.last_snapshot = format::save(&app.topo);
+        // Предзагрузка shell-диалогов: первый «Обзор…» не тормозит на инициализации COM.
+        #[cfg(windows)]
+        std::thread::spawn(|| unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+            let _warm = rfd::FileDialog::new();
+            windows::Win32::System::Com::CoUninitialize();
+        });
         app
     }
 
@@ -347,6 +359,7 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         let dir = self.last_dir.clone();
         let name = file_name;
+        let hwnd = self.window_hwnd;
         std::thread::spawn(move || {
             #[cfg(windows)]
             unsafe {
@@ -355,7 +368,17 @@ impl App {
                     windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
                 );
             }
-            let mut dlg = rfd::FileDialog::new();
+            let mut dlg = rfd::FileDialog::new().set_title(match kind {
+                0 => "Открыть проект",
+                1 => "Сохранить проект",
+                2 => "Выбрать изображение",
+                3 => "Экспорт PDU (TXT)",
+                _ => "Экспорт PDU (pcap)",
+            });
+            #[cfg(windows)]
+            if hwnd != 0 {
+                dlg = dlg.set_parent(&ParentWin(hwnd));
+            }
             let result = match kind {
                 0 => {
                     dlg = dlg.add_filter("Проект NTS", &["ept"]);
@@ -3313,7 +3336,17 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        {
+            use raw_window_handle::HasWindowHandle;
+            if let Ok(h) = frame.window_handle() {
+                if let raw_window_handle::RawWindowHandle::Win32(w) = h.as_raw() {
+                    self.window_hwnd = w.hwnd.get() as usize;
+                }
+            }
+        }
+        let _ = frame;
         self.shot_step(ctx);
         self.poll_file_dialog(ctx);
         if ctx.input(|i| i.viewport().close_requested())
@@ -4230,5 +4263,41 @@ mod iptv_demo_tests {
         let head_ip = engine::server_ip(head).unwrap();
         let res = engine::simulate_ping(&t, pc.id, head_ip, None);
         assert!(res.success, "ping: {}", res.message);
+    }
+}
+
+#[cfg(windows)]
+struct ParentWin(usize);
+
+#[cfg(windows)]
+impl raw_window_handle::HasWindowHandle for ParentWin {
+    fn window_handle(
+        &self,
+    ) -> Result<raw_window_handle::WindowHandle, raw_window_handle::HandleError> {
+        use std::num::NonZeroIsize;
+        let raw = NonZeroIsize::new(self.0 as isize)
+            .ok_or(raw_window_handle::HandleError::Unavailable)?;
+        Ok(unsafe {
+            raw_window_handle::WindowHandle::borrow_raw(
+                raw_window_handle::RawWindowHandle::Win32(
+                    raw_window_handle::Win32WindowHandle::new(raw),
+                ),
+            )
+        })
+    }
+}
+
+#[cfg(windows)]
+impl raw_window_handle::HasDisplayHandle for ParentWin {
+    fn display_handle(
+        &self,
+    ) -> Result<raw_window_handle::DisplayHandle, raw_window_handle::HandleError> {
+        Ok(unsafe {
+            raw_window_handle::DisplayHandle::borrow_raw(
+                raw_window_handle::RawDisplayHandle::Windows(
+                    raw_window_handle::WindowsDisplayHandle::new(),
+                ),
+            )
+        })
     }
 }

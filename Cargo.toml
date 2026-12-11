@@ -14,6 +14,7 @@ eframe = { version = "0.31.1", default-features = false, features = ["glow", "de
 egui = "0.31.1"
 rfd = { version = "0.15", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = ["Win32_Media_MediaFoundation", "Win32_Foundation", "Win32_System_Com"] }
