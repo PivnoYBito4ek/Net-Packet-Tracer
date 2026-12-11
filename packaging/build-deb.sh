@@ -4,7 +4,7 @@
 set -euo pipefail
 
 BIN="${1:-target/release/NTS}"
-VERSION="${VERSION:-1.3.0}"
+VERSION="${VERSION:-1.3.1}"
 ARCH="${ARCH:-amd64}"
 OUT="nts_${VERSION}_${ARCH}.deb"
 

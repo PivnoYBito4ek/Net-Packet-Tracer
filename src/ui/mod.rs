@@ -20,7 +20,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "NTS — NetTopologySimulator";
-pub const APP_VERSION: &str = "1.3.0";
+pub const APP_VERSION: &str = "1.3.1";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
@@ -91,6 +91,7 @@ pub struct App {
     pub cable: CableType,
     pub pending: Option<Endpoint>,
     pub iface_picker: Option<DevId>,
+    pub placing: Option<DevKind>,
     pub zoom: f32,
     pub pan: Vec2,
     pub palette_cat: Category,
@@ -192,6 +193,7 @@ impl App {
             cable: CableType::Straight,
             pending: None,
             iface_picker: None,
+            placing: None,
             zoom: 1.0,
             pan: Vec2::new(40.0, 10.0),
             palette_cat: Category::Routers,
@@ -1037,6 +1039,7 @@ impl App {
         if esc {
             self.pending = None;
             self.iface_picker = None;
+            self.placing = None;
         }
         if f5 {
             self.load_demo();
@@ -1362,14 +1365,22 @@ impl App {
                             .collect();
                         for kind in kinds {
                             if self.palette_tile(ui, kind) {
-                                self.add_device(kind);
+                                if self.placing == Some(kind) {
+                                    self.placing = None;
+                                    self.status = "Постановка отменена".to_string();
+                                } else {
+                                    self.placing = Some(kind);
+                                    self.status =
+                                        "Кликните по рабочей области, чтобы разместить устройство (Esc — отмена)"
+                                            .to_string();
+                                }
                             }
                         }
                         ui.add_space(6.0);
                         ui.separator();
                         ui.label(
                             RichText::new(
-                                "Совет: выберите «Кабель», затем щёлкните по двум устройствам — соединение создастся автоматически.",
+                                "Совет: кликните модель в палитре, затем кликните по рабочему полю, куда поставить устройство. Для кабеля выберите «Кабель» и щёлкните по двум устройствам — интерфейс подберётся в диалоге.",
                             )
                             .small()
                             .color(theme::muted()),
@@ -1382,13 +1393,15 @@ impl App {
         let w = ui.available_width();
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 54.0), Sense::click());
         let p = ui.painter();
-        let bg = if resp.hovered() {
+        let bg = if self.placing == Some(kind) {
+            theme::panel3()
+        } else if resp.hovered() {
             theme::panel3()
         } else {
             theme::panel2()
         };
         p.rect_filled(rect, egui::CornerRadius::same(6), bg);
-        if resp.hovered() {
+        if resp.hovered() || self.placing == Some(kind) {
             p.rect_stroke(
                 rect,
                 egui::CornerRadius::same(6),

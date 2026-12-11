@@ -1,6 +1,6 @@
 # Maintainer: Net Packet Tracer Contributors (see README)
 pkgname=nts
-pkgver=1.3.0
+pkgver=1.3.1
 pkgrel=1
 pkgdesc="Net Packet Tracer (NTS) — альтернатива Cisco Packet Tracer с открытым кодом"
 arch=('x86_64')

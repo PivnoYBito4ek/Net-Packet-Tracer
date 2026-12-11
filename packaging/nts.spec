@@ -1,5 +1,5 @@
 Name:           nts
-Version:        1.3.0
+Version:        1.3.1
 Release:        1%{?dist}
 Summary:        Net Packet Tracer (NTS) — симулятор сетей с открытым кодом
 
@@ -49,6 +49,9 @@ install -Dm0644 assets/icon.png %{buildroot}%{_datadir}/icons/hicolor/512x512/ap
 %{_datadir}/icons/hicolor/512x512/apps/nts.png
 
 %changelog
+* Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.3.1-1
+- Исправлены подписи в выборе интерфейсов; ручная постановка устройств кликом
+
 * Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.3.0-1
 - NAT PAT, Media Bridge на Wi-Fi Router, диалог выбора интерфейсов; удалён IPTV
 

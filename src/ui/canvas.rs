@@ -148,6 +148,38 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         }
     }
 
+    // ----- призрак нового устройства в режиме постановки -----
+    if let Some(kind) = app.placing {
+        if let Some(mouse) = resp.hover_pos() {
+            let wpos = snapped_world(app, rect, mouse);
+            let center = w2s(app, rect, (wpos.x, wpos.y));
+            let icon_rect = Rect::from_center_size(
+                center,
+                Vec2::new(96.0, 74.0) * app.zoom * app.settings.icon_scale,
+            );
+            painter.rect_filled(
+                icon_rect.expand(6.0),
+                8.0,
+                theme::accent().gamma_multiply(0.22),
+            );
+            painter.rect_stroke(
+                icon_rect.expand(6.0),
+                8.0,
+                Stroke::new(1.5, theme::accent()),
+                StrokeKind::Inside,
+            );
+            icons::draw(&painter, icon_rect, kind, false, true, app.zoom);
+            painter.text(
+                Pos2::new(center.x, icon_rect.bottom() + 8.0),
+                Align2::CENTER_TOP,
+                kind.title_ru(),
+                FontId::proportional((12.0 * app.zoom).clamp(9.0, 15.0)),
+                theme::accent(),
+            );
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+    }
+
     // ----- подписи интерфейсов -----
     if app.settings.port_labels && app.zoom > 0.45 {
         draw_interface_labels(app, &painter, rect, hovered_dev);
@@ -173,6 +205,17 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     // ----- ввод -----
     if resp.clicked() {
         if let Some(pos) = resp.interact_pointer_pos() {
+            if app.placing.is_some() {
+                let kind = app.placing.take().unwrap();
+                let wpos = snapped_world(app, rect, pos);
+                let id = app.topo.add_device(kind, (wpos.x, wpos.y));
+                app.dirty = true;
+                app.select(Some(id));
+                if let Some(d) = app.topo.device(id) {
+                    let msg = format!("Размещено: {} ({})", d.name, d.model());
+                    app.log_line(msg);
+                }
+            } else {
             match app.tool {
                 Tool::Select => {
                     if let Some(id) = hovered_dev {
@@ -198,6 +241,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         app.log_line("Связь удалена");
                     }
                 }
+            }
             }
         }
     }
@@ -1000,7 +1044,7 @@ fn draw_iface_picker(app: &mut App, ui: &mut Ui) {
                                 };
                                 let ip = p.ip.map(|n| n.to_string()).unwrap_or_default();
                                 let label = format!(
-                                    "{} · {}{}{}",
+                                    "{} · {} · {}{}",
                                     p.name,
                                     media_ru,
                                     status,
@@ -1073,6 +1117,16 @@ fn draw_iface_picker(app: &mut App, ui: &mut Ui) {
 // ---------------------------------------------------------------------------
 // Геометрия
 // ---------------------------------------------------------------------------
+
+fn snapped_world(app: &App, rect: Rect, pos: Pos2) -> Pos2 {
+    let w = s2w(app, rect, pos);
+    if app.settings.grid && app.settings.grid_step > 1.0 {
+        let step = app.settings.grid_step;
+        Pos2::new((w.x / step).round() * step, (w.y / step).round() * step)
+    } else {
+        w
+    }
+}
 
 pub fn w2s(app: &App, rect: Rect, p: (f32, f32)) -> Pos2 {
     rect.min + app.pan + Vec2::new(p.0, p.1) * app.zoom
