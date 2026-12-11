@@ -75,7 +75,7 @@ jobs:
           set -euo pipefail
           tar --exclude=.git --exclude=target -czf /tmp/Net-Packet-Tracer-1.2.0.tar.gz --transform 's,^,Net-Packet-Tracer-1.2.0/,' .
           mkdir -p "$HOME/rpmbuild/SOURCES" "$HOME/rpmbuild/SPECS" "$HOME/rpmbuild/BUILD" "$HOME/rpmbuild/RPMS"
-          cp /tmp/Net-Packet-Tracer-1.2.0.tar.gz "$HOME/rpmbuild/SOURCES/"
+          cp /tmp/Net-Packet-Tracer-1.2.0.tar.gz "$HOME/rpmbuild/SOURCES/nts-1.2.0.tar.gz"
           cp packaging/nts.spec "$HOME/rpmbuild/SPECS/"
           rpmbuild -bb "$HOME/rpmbuild/SPECS/nts.spec" --define "_topdir $HOME/rpmbuild"
           find "$HOME/rpmbuild/RPMS" -name '*.rpm' -print

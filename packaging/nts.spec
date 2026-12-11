@@ -49,5 +49,5 @@ install -Dm0644 assets/icon.png %{buildroot}%{_datadir}/icons/hicolor/512x512/ap
 %{_datadir}/icons/hicolor/512x512/apps/nts.png
 
 %changelog
-* Thu Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.2.0-1
+* Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.2.0-1
 - Initial Fedora package template
