@@ -160,6 +160,8 @@ pub struct App {
     pub shot_path: Option<PathBuf>,
     pub shot_requested: bool,
     pub shot_wait: f32,
+    pub file_rx: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
+    pub file_kind: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -258,6 +260,8 @@ impl App {
             shot_path: shot,
             shot_requested: false,
             shot_wait: 0.0,
+            file_rx: None,
+            file_kind: 0,
         };
         app.ping_src = app.topo.devices.keys().next().copied();
         if let Some(path) = open {
@@ -334,6 +338,150 @@ impl App {
             self.log_line(format!("Открыта консоль {name}"));
         }
         self.select(Some(id));
+    }
+
+    fn spawn_file_dialog(&mut self, kind: u8, file_name: String) {
+        if self.file_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = self.last_dir.clone();
+        let name = file_name;
+        std::thread::spawn(move || {
+            #[cfg(windows)]
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                );
+            }
+            let mut dlg = rfd::FileDialog::new();
+            let result = match kind {
+                0 => {
+                    dlg = dlg.add_filter("Проект NTS", &["ept"]);
+                    if dir.is_dir() {
+                        dlg = dlg.set_directory(&dir);
+                    }
+                    dlg.pick_file()
+                }
+                1 => {
+                    dlg = dlg.add_filter("Проект NTS", &["ept"]);
+                    if !name.is_empty() {
+                        dlg = dlg.set_file_name(&name);
+                    }
+                    if dir.is_dir() {
+                        dlg = dlg.set_directory(&dir);
+                    }
+                    dlg.save_file()
+                }
+                2 => {
+                    dlg = dlg.add_filter("Изображения", &["png", "jpg", "jpeg", "bmp"]);
+                    dlg.pick_file()
+                }
+                3 => dlg
+                    .add_filter("Текст", &["txt"])
+                    .set_file_name("nts_pdu.txt")
+                    .save_file(),
+                _ => dlg
+                    .add_filter("pcap", &["pcap"])
+                    .set_file_name("nts_pdu.pcap")
+                    .save_file(),
+            };
+            let _ = tx.send(result);
+            #[cfg(windows)]
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        });
+        self.file_rx = Some(rx);
+        self.file_kind = kind;
+    }
+
+    fn poll_file_dialog(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.file_rx else { return };
+        let res = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => {
+                self.file_rx = None;
+                return;
+            }
+        };
+        self.file_rx = None;
+        let Some(path) = res else { return };
+        match self.file_kind {
+            0 => {
+                if let Some(parent) = path.parent() {
+                    self.last_dir = parent.to_path_buf();
+                }
+                self.open_path(path);
+            }
+            1 => {
+                let mut p = path;
+                if p.extension().is_none() {
+                    p.set_extension("ept");
+                }
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                    self.last_dir = parent.to_path_buf();
+                }
+                self.save_path(p);
+                if self.close_pending {
+                    self.close_pending = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            2 => {
+                let s = path.display().to_string();
+                self.settings.bg_image = s.clone();
+                self.bg_path_applied = s;
+                self.settings.bg_mode = crate::settings::BgMode::Image;
+                if self.settings.panel_alpha == 0 {
+                    self.settings.panel_alpha = 35;
+                }
+                self.bg_key.clear();
+                self.settings.save();
+                self.theme_dirty = true;
+            }
+            3 => match std::fs::write(&path, self.pdu.join("\n")) {
+                Ok(()) => self.log_line(format!("PDU экспортированы: {}", path.display())),
+                Err(e) => self.log_line(format!("Ошибка экспорта PDU: {e}")),
+            },
+            _ => {
+                let packets = self.build_pcap_packets();
+                if packets.is_empty() {
+                    self.log_line("Нет PDU с IP-адресами для pcap".to_string());
+                } else {
+                    match crate::pcap::write(&path, &packets) {
+                        Ok(()) => self.log_line(format!(
+                            "Экспортировано {} пакетов: {}",
+                            packets.len(),
+                            path.display()
+                        )),
+                        Err(e) => self.log_line(format!("Ошибка pcap: {e}")),
+                    }
+                }
+            }
+        }
+    }
+
+    fn build_pcap_packets(&self) -> Vec<crate::pcap::Packet> {
+        let mut packets = Vec::new();
+        for (i, r) in self.pdu_records.iter().enumerate() {
+            if let (Some(src), Some(dst)) = (r.src, r.dst) {
+                let id = (i + 1) as u8;
+                packets.push(crate::pcap::Packet {
+                    src_mac: [0x02, 0, 0, 0, id, 1],
+                    dst_mac: [0x02, 0, 0, 0, id, 2],
+                    src_ip: src,
+                    dst_ip: dst,
+                    ttl: 64,
+                    icmp_id: 0x4e54,
+                    icmp_seq: id as u16,
+                });
+            }
+        }
+        packets
     }
 
     fn reset_history(&mut self) {
@@ -624,8 +772,11 @@ impl App {
         if let Some(p) = self.file.clone() {
             self.save_path(p);
         } else {
-            self.dialog = Dialog::SaveAs;
-            self.dialog_text = default_path(&self.topo.title).display().to_string();
+            let name = default_path(&self.topo.title)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            self.spawn_file_dialog(1, name);
         }
     }
 
@@ -841,8 +992,7 @@ impl App {
             self.save_current();
         }
         if ctrl && ctx.input(|i| i.key_pressed(egui::Key::O)) {
-            self.dialog = Dialog::Open;
-            self.dialog_text = self.last_dir.display().to_string();
+            self.spawn_file_dialog(0, String::new());
         }
         if ctrl && ctx.input(|i| i.key_pressed(egui::Key::N)) {
             self.new_topology();
@@ -887,8 +1037,7 @@ impl App {
                             ui.close_menu();
                         }
                         if ui.button("Открыть…            Ctrl+O").clicked() {
-                            self.dialog = Dialog::Open;
-                            self.dialog_text = self.last_dir.display().to_string();
+                            self.spawn_file_dialog(0, String::new());
                             ui.close_menu();
                         }
                         if ui.button("Сохранить           Ctrl+S").clicked() {
@@ -896,9 +1045,11 @@ impl App {
                             ui.close_menu();
                         }
                         if ui.button("Сохранить как…").clicked() {
-                            self.dialog = Dialog::SaveAs;
-                            self.dialog_text =
-                                default_path(&self.topo.title).display().to_string();
+                            let name = default_path(&self.topo.title)
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            self.spawn_file_dialog(1, name);
                             ui.close_menu();
                         }
                         ui.separator();
@@ -1044,8 +1195,7 @@ impl App {
                 .on_hover_text("Открыть проект .ept (Ctrl+O)")
                 .clicked()
             {
-                self.dialog = Dialog::Open;
-                self.dialog_text = self.last_dir.display().to_string();
+                self.spawn_file_dialog(0, String::new());
             }
             if ui.button("Сохранить").on_hover_text("Ctrl+S").clicked() {
                 self.save_current();
@@ -2326,48 +2476,18 @@ impl App {
                 ui.ctx().copy_text(self.pdu.join("\\n"));
             }
             if ui.button("Экспорт TXT…").clicked() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Текст", &["txt"])
-                    .set_file_name("nts_pdu.txt")
-                    .save_file()
-                {
-                    match std::fs::write(&path, self.pdu.join("\\n")) {
-                        Ok(()) => self.log_line(format!("PDU экспортированы: {}", path.display())),
-                        Err(e) => self.log_line(format!("Ошибка экспорта PDU: {e}")),
-                    }
+                let empty = self.pdu.is_empty();
+                if empty {
+                    self.log_line("Нет PDU для экспорта".to_string());
+                } else {
+                    self.spawn_file_dialog(3, String::new());
                 }
             }
             if ui.button("Экспорт pcap…").clicked() {
-                let mut packets = Vec::new();
-                for (i, r) in self.pdu_records.iter().enumerate() {
-                    if let (Some(src), Some(dst)) = (r.src, r.dst) {
-                        let id = (i + 1) as u8;
-                        packets.push(crate::pcap::Packet {
-                            src_mac: [0x02, 0, 0, 0, id, 1],
-                            dst_mac: [0x02, 0, 0, 0, id, 2],
-                            src_ip: src,
-                            dst_ip: dst,
-                            ttl: 64,
-                            icmp_id: 0x4e54,
-                            icmp_seq: id as u16,
-                        });
-                    }
-                }
-                if packets.is_empty() {
+                if self.build_pcap_packets().is_empty() {
                     self.log_line("Нет PDU с IP-адресами для pcap".to_string());
-                } else if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("pcap", &["pcap"])
-                    .set_file_name("nts_pdu.pcap")
-                    .save_file()
-                {
-                    match crate::pcap::write(&path, &packets) {
-                        Ok(()) => self.log_line(format!(
-                            "Экспортировано {} пакетов: {}",
-                            packets.len(),
-                            path.display()
-                        )),
-                        Err(e) => self.log_line(format!("Ошибка pcap: {e}")),
-                    }
+                } else {
+                    self.spawn_file_dialog(4, String::new());
                 }
             }
             ui.label(
@@ -2626,8 +2746,7 @@ impl App {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         match self.dialog {
-            Dialog::Open => self.dialog_open(ctx),
-            Dialog::SaveAs => self.dialog_save(ctx),
+            Dialog::Open | Dialog::SaveAs => {}
             Dialog::Ping => self.dialog_ping(ctx),
             Dialog::Settings => self.dialog_settings(ctx),
             Dialog::About => self.dialog_about(ctx),
@@ -2849,16 +2968,7 @@ impl App {
                                     .hint_text("C:\\Pictures\\background.png"),
                             );
                             if ui.button("Обзор…").clicked() {
-                                if let Some(p) = pick_image_file() {
-                                    self.settings.bg_image = p.clone();
-                                    self.bg_path_applied = p;
-                                    self.settings.bg_mode = BgMode::Image;
-                                    if self.settings.panel_alpha == 0 {
-                                        self.settings.panel_alpha = 35;
-                                    }
-                                    self.bg_key.clear();
-                                    self.settings.save();
-                                }
+                                self.spawn_file_dialog(2, String::new());
                             }
                             if ui.button("Проводник").clicked() {
                                 reveal_file(&self.settings.bg_image);
@@ -3003,8 +3113,11 @@ impl App {
                 } else {
                     self.close_pending = true;
                     self.close_confirm = false;
-                    self.dialog = Dialog::SaveAs;
-                    self.dialog_text = default_path(&self.topo.title).display().to_string();
+                    let name = default_path(&self.topo.title)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    self.spawn_file_dialog(1, name);
                 }
             }
             2 => {
@@ -3016,142 +3129,6 @@ impl App {
                 self.close_confirm = false;
             }
             _ => {}
-        }
-    }
-
-    fn dialog_open(&mut self, ctx: &egui::Context) {
-        let mut open = true;
-        let mut chosen: Option<PathBuf> = None;
-        let mut close = false;
-        egui::Window::new("Открыть проект")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(520.0)
-            .show(ctx, |ui| {
-                ui.label("Путь к файлу или папке:");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.dialog_text)
-                            .desired_width(f32::INFINITY),
-                    );
-                    if ui.button("Обзор…").clicked() {
-                        let mut dlg = rfd::FileDialog::new()
-                            .add_filter("Проект NTS", &["ept"]);
-                        if self.last_dir.is_dir() {
-                            dlg = dlg.set_directory(&self.last_dir);
-                        }
-                        if let Some(f) = dlg.pick_file() {
-                            chosen = Some(f);
-                        }
-                    }
-                    if ui.button("Обновить").clicked() {
-                        self.last_dir = PathBuf::from(self.dialog_text.clone());
-                    }
-                });
-                let dir = PathBuf::from(&self.dialog_text);
-                let dir = if dir.is_file() {
-                    dir.parent().map(|p| p.to_path_buf()).unwrap_or(dir)
-                } else {
-                    dir
-                };
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .max_height(300.0)
-                    .show(ui, |ui| {
-                        for f in list_ept(&dir) {
-                            let name = f
-                                .file_name()
-                                .map(|x| x.to_string_lossy().to_string())
-                                .unwrap_or_default();
-                            if ui.selectable_label(false, name).clicked() {
-                                chosen = Some(f.clone());
-                            }
-                        }
-                    });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Открыть").clicked() {
-                        chosen = Some(PathBuf::from(self.dialog_text.clone()));
-                    }
-                    if ui.button("Отмена").clicked() {
-                        close = true;
-                    }
-                });
-            });
-        if let Some(p) = chosen {
-            if p.is_dir() {
-                self.last_dir = p;
-            } else {
-                self.open_path(p.clone());
-                self.last_dir = p
-                    .parent()
-                    .map(|x| x.to_path_buf())
-                    .unwrap_or_else(|| self.last_dir.clone());
-                self.dialog = Dialog::None;
-            }
-        }
-        if !open || close {
-            self.dialog = Dialog::None;
-        }
-    }
-
-    fn dialog_save(&mut self, ctx: &egui::Context) {
-        let mut open = true;
-        let mut do_save = false;
-        let mut close = false;
-        egui::Window::new("Сохранить проект как")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(560.0)
-            .show(ctx, |ui| {
-                ui.label("Путь к файлу .ept:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.dialog_text)
-                        .desired_width(f32::INFINITY),
-                );
-                if ui.button("Обзор…").clicked() {
-                    let mut dlg = rfd::FileDialog::new()
-                        .add_filter("Проект NTS", &["ept"]);
-                    if let Some(name) = PathBuf::from(&self.dialog_text).file_name() {
-                        dlg = dlg.set_file_name(name.to_string_lossy());
-                    }
-                    if let Some(f) = dlg.save_file() {
-                        self.dialog_text = f.display().to_string();
-                    }
-                }
-                ui.horizontal(|ui| {
-                    if ui.button("Сохранить").clicked() {
-                        do_save = true;
-                    }
-                    if ui.button("Отмена").clicked() {
-                        close = true;
-                    }
-                });
-            });
-        if do_save {
-            let mut p = PathBuf::from(self.dialog_text.clone());
-            if p.extension().is_none() {
-                p.set_extension("ept");
-            }
-            if let Some(parent) = p.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            self.save_path(p.clone());
-            self.last_dir = p
-                .parent()
-                .map(|x| x.to_path_buf())
-                .unwrap_or_else(|| self.last_dir.clone());
-            self.dialog = Dialog::None;
-            if self.close_pending {
-                self.close_pending = false;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        }
-        if !open || close {
-            self.close_pending = false;
-            self.dialog = Dialog::None;
         }
     }
 
@@ -3338,6 +3315,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.shot_step(ctx);
+        self.poll_file_dialog(ctx);
         if ctx.input(|i| i.viewport().close_requested())
             && self.dirty
             && !self.close_confirm
@@ -3390,27 +3368,6 @@ pub fn save_dir() -> PathBuf {
     let dir = base.join("Сохранения");
     let _ = std::fs::create_dir_all(&dir);
     dir
-}
-
-fn pick_image_file() -> Option<String> {
-    let tmp = std::env::temp_dir().join("nts_bg_pick.txt");
-    let _ = std::fs::remove_file(&tmp);
-    let script = format!(
-        "Add-Type -AssemblyName System.Windows.Forms; \
-         $d=New-Object System.Windows.Forms.OpenFileDialog; \
-         $d.Filter='Изображения (*.png;*.jpg;*.jpeg;*.bmp)|*.png;*.jpg;*.jpeg;*.bmp|Все файлы (*.*)|*.*'; \
-         $d.CheckFileExists=$true; \
-         if($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){{ \
-            [IO.File]::WriteAllText('{}',$d.FileName) }}",
-        tmp.display()
-    );
-    let _ = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-STA", "-Command", &script])
-        .status();
-    std::fs::read_to_string(&tmp)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && Path::new(s).exists())
 }
 
 fn reveal_file(path: &str) {
