@@ -1,0 +1,27 @@
+[package]
+name = "nts"
+version = "1.2.0"
+edition = "2021"
+description = "NTS (NetTopologySimulator) — Net Packet Tracer"
+authors = ["NTS project"]
+
+[[bin]]
+name = "NTS"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["glow", "default_fonts"] }
+egui = "0.31.1"
+rfd = { version = "0.15", default-features = false }
+windows = { version = "0.58", features = ["Win32_Media_MediaFoundation", "Win32_Foundation", "Win32_System_Com"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 1

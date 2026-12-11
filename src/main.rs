@@ -1,0 +1,115 @@
+//! Net Packet Tracer — учебный эмулятор сетей с оборудованием NTS.
+//!
+//! Полностью самостоятельная реализация: графический интерфейс, CLI,
+//! модель оборудования и симуляция сети написаны с нуля на Rust.
+
+// Copyright (C) 2026 Net Packet Tracer contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod cli;
+mod engine;
+mod format;
+mod model;
+mod pcap;
+mod prog;
+mod settings;
+mod ui;
+
+use std::path::PathBuf;
+
+fn main() -> eframe::Result {
+    let mut shot: Option<PathBuf> = None;
+    let mut save_demo: Option<PathBuf> = None;
+    let mut save_iptv_demo: Option<PathBuf> = None;
+    let mut save_wifi_demo: Option<PathBuf> = None;
+    let mut save_bridge_demo: Option<PathBuf> = None;
+    let mut open: Option<PathBuf> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        if a == "--shot" {
+            shot = args.next().map(PathBuf::from);
+        } else if a == "--save-demo" {
+            save_demo = args.next().map(PathBuf::from);
+        } else if a == "--save-iptv-demo" {
+            save_iptv_demo = args.next().map(PathBuf::from);
+        } else if a == "--save-wifi-demo" {
+            save_wifi_demo = args.next().map(PathBuf::from);
+        } else if a == "--save-bridge-demo" {
+            save_bridge_demo = args.next().map(PathBuf::from);
+        } else if a == "--open" {
+            open = args.next().map(PathBuf::from);
+        } else if a.to_ascii_lowercase().ends_with(".ept") {
+            open = Some(PathBuf::from(a));
+        }
+    }
+
+    if let Some(path) = save_bridge_demo {
+        let topo = ui::demo_bridge_topology();
+        let text = format::save(&topo);
+        if let Err(e) = std::fs::write(&path, text) {
+            eprintln!("Не удалось сохранить Media Bridge демо: {e}");
+            std::process::exit(1);
+        }
+        println!("Сохранено: {}", path.display());
+        return Ok(());
+    }
+    if let Some(path) = save_wifi_demo {
+        let topo = ui::demo_wifi_topology();
+        let text = format::save(&topo);
+        if let Err(e) = std::fs::write(&path, text) {
+            eprintln!("Не удалось сохранить Wi-Fi демо: {e}");
+            std::process::exit(1);
+        }
+        println!("Сохранено: {}", path.display());
+        return Ok(());
+    }
+    if let Some(path) = save_iptv_demo {
+        let topo = ui::demo_iptv_topology();
+        let text = format::save(&topo);
+        if let Err(e) = std::fs::write(&path, text) {
+            eprintln!("Не удалось сохранить демо IPTV: {e}");
+            std::process::exit(1);
+        }
+        println!("Сохранено: {}", path.display());
+        return Ok(());
+    }
+    if let Some(path) = save_demo {
+        let topo = ui::demo_topology();
+        let text = format::save(&topo);
+        match std::fs::write(&path, text) {
+            Ok(()) => println!("Демо-топология сохранена: {}", path.display()),
+            Err(e) => eprintln!("Не удалось сохранить {}: {e}", path.display()),
+        }
+        return Ok(());
+    }
+
+    let icon = image::load_from_memory(include_bytes!("../assets/icon.png"))
+        .ok()
+        .map(|img| {
+            let rgba = img.to_rgba8();
+            let (width, height) = rgba.dimensions();
+            egui::IconData {
+                rgba: rgba.into_raw(),
+                width,
+                height,
+            }
+        });
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([1024.0, 640.0])
+        .with_title("NTS — NetTopologySimulator");
+    if let Some(icon) = icon {
+        viewport = viewport.with_icon(icon);
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        vsync: true,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "NTS — NetTopologySimulator",
+        options,
+        Box::new(move |cc| Ok(Box::new(ui::App::new(cc, shot.clone(), open.clone())))),
+    )
+}

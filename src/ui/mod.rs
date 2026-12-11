@@ -1,0 +1,4270 @@
+//! GUI приложения: панели, палитра оборудования, инспектор, диалоги,
+//! демонстрационная топология и связка с движком/CLI.
+
+pub mod canvas;
+pub mod device;
+pub mod icons;
+pub mod iptv;
+pub mod terminal;
+pub mod video;
+pub mod wifi;
+pub mod theme;
+
+use crate::cli::{self, CliSession, LineKind};
+use crate::engine;
+use crate::format;
+use crate::model::*;
+use crate::prog;
+use crate::settings::{BgMode, Settings};
+use egui::{Align, Align2, FontId, Frame, Layout, Margin, RichText, Sense, Stroke, Ui, Vec2};
+use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+
+pub const APP_NAME: &str = "NTS — NetTopologySimulator";
+pub const APP_VERSION: &str = "1.2.0";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tool {
+    Select,
+    Connect,
+    Delete,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BottomTab {
+    Cli,
+    Config,
+    Program,
+    Log,
+    Pdu,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dialog {
+    None,
+    Open,
+    SaveAs,
+    Ping,
+    Settings,
+    About,
+    Help,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CtxTarget {
+    Device(DevId),
+    Link(LinkId),
+    Canvas,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CtxMenu {
+    pub pos: egui::Pos2,
+    pub target: CtxTarget,
+    pub opened_at: f32,
+}
+
+#[derive(Clone)]
+pub struct PduRecord {
+    pub text: String,
+    pub src: Option<Ipv4Addr>,
+    pub dst: Option<Ipv4Addr>,
+    pub success: bool,
+    pub rtt_ms: u32,
+    pub encrypted: bool,
+    pub hops: Vec<String>,
+}
+
+pub struct Anim {
+    pub path: Vec<DevId>,
+    pub t: f32,
+    pub success: bool,
+    pub label: String,
+}
+
+pub struct App {
+    pub topo: Topology,
+    pub file: Option<PathBuf>,
+    pub dirty: bool,
+    pub selected: Option<DevId>,
+    pub selected_link: Option<LinkId>,
+    pub tool: Tool,
+    pub cable: CableType,
+    pub pending: Option<Endpoint>,
+    pub zoom: f32,
+    pub pan: Vec2,
+    pub palette_cat: Category,
+    pub sessions: BTreeMap<DevId, CliSession>,
+    pub cli_dev: Option<DevId>,
+    pub bottom_tab: BottomTab,
+    pub dialog: Dialog,
+    pub dialog_text: String,
+    pub status: String,
+    pub log: Vec<String>,
+    pub pdu: Vec<String>,
+    pub pdu_records: Vec<PduRecord>,
+    pub pdu_selected: Option<usize>,
+    pub anim: Option<Anim>,
+    pub settings: Settings,
+    pub ctx_menu: Option<CtxMenu>,
+    pub prog_out: BTreeMap<DevId, Vec<String>>,
+    pub voip_number: String,
+    pub voip_server: String,
+    pub voip_protocol: String,
+    pub voip_codec: String,
+    pub call_target: String,
+    pub ext_num: String,
+    pub ext_ip: String,
+    pub new_vlan: String,
+    pub dev_window: Option<DevId>,
+    pub dev_ui: Option<device::DeviceUi>,
+    pub cli_window: Option<DevId>,
+    pub cli_size: u8,
+    pub cli_w: f32,
+    pub cli_h: f32,
+    pub cli_font: f32,
+    pub cli_w_edit: f32,
+    pub cli_h_edit: f32,
+    pub cli_font_edit: f32,
+    pub cli_settings_open: bool,
+    pub cli_rev: u32,
+    pub bg_tex: Option<egui::TextureHandle>,
+    pub bg_key: String,
+    pub glass_now: Option<u8>,
+    pub bg_path_applied: String,
+    pub close_confirm: bool,
+    pub close_pending: bool,
+    pub theme_dirty: bool,
+    pub undo_stack: Vec<String>,
+    pub redo_stack: Vec<String>,
+    pub last_snapshot: String,
+    pub restoring: bool,
+    pub simulation: bool,
+    pub sim_paused: bool,
+    pub canvas_rect: egui::Rect,
+    pub name_buf: String,
+    pub name_for: Option<DevId>,
+    pub ip_buf: String,
+    pub mask_buf: String,
+    pub gw_buf: String,
+    pub dns_buf: String,
+    pub ping_src: Option<DevId>,
+    pub ping_dst: String,
+    pub last_dir: PathBuf,
+    pub time: f32,
+    pub focus_cli: bool,
+    pub drag: Option<DragState>,
+    pub fit_pending: bool,
+    pub shot_path: Option<PathBuf>,
+    pub shot_requested: bool,
+    pub shot_wait: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct DragState {
+    pub dev: Option<DevId>,
+    pub last: egui::Pos2,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, shot: Option<PathBuf>, open: Option<PathBuf>) -> Self {
+        let settings = Settings::load();
+        let bg_path_applied = settings.bg_image.clone();
+        theme::install(
+            &cc.egui_ctx,
+            settings.theme,
+            settings.accent,
+            settings.ui_scale,
+            settings.density,
+        );
+        let topo = Topology::empty();
+        let mut app = Self {
+            topo,
+            file: None,
+            dirty: false,
+            selected: None,
+            selected_link: None,
+            tool: Tool::Select,
+            cable: CableType::Straight,
+            pending: None,
+            zoom: 1.0,
+            pan: Vec2::new(40.0, 10.0),
+            palette_cat: Category::Routers,
+            sessions: BTreeMap::new(),
+            cli_dev: None,
+            bottom_tab: BottomTab::Cli,
+            dialog: Dialog::None,
+            dialog_text: String::new(),
+            status: "Пустая топология. Добавьте оборудование из палитры или нажмите F5 для демо."
+                .to_string(),
+            log: vec!["Запуск NTS (NetTopologySimulator)".to_string()],
+            pdu: Vec::new(),
+            pdu_records: Vec::new(),
+            pdu_selected: None,
+            anim: None,
+            settings,
+            ctx_menu: None,
+            prog_out: BTreeMap::new(),
+            voip_number: String::new(),
+            voip_server: String::new(),
+            voip_protocol: "sip".to_string(),
+            voip_codec: "g711".to_string(),
+            call_target: String::new(),
+            ext_num: String::new(),
+            ext_ip: String::new(),
+            new_vlan: String::new(),
+            dev_window: None,
+            dev_ui: None,
+            cli_window: None,
+            cli_size: 1,
+            cli_w: 860.0,
+            cli_h: 560.0,
+            cli_font: 12.5,
+            cli_w_edit: 860.0,
+            cli_h_edit: 560.0,
+            cli_font_edit: 12.5,
+            cli_settings_open: false,
+            cli_rev: 0,
+            bg_tex: None,
+            bg_key: String::new(),
+            glass_now: None,
+            bg_path_applied,
+            close_confirm: false,
+            close_pending: false,
+            theme_dirty: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            last_snapshot: String::new(),
+            restoring: false,
+            simulation: false,
+            sim_paused: false,
+            canvas_rect: egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 600.0)),
+            name_buf: String::new(),
+            name_for: None,
+            ip_buf: String::new(),
+            mask_buf: "255.255.255.0".to_string(),
+            gw_buf: String::new(),
+            dns_buf: String::new(),
+            ping_src: None,
+            ping_dst: String::new(),
+            last_dir: save_dir(),
+            time: 0.0,
+            focus_cli: false,
+            drag: None,
+            fit_pending: true,
+            shot_path: shot,
+            shot_requested: false,
+            shot_wait: 0.0,
+        };
+        app.ping_src = app.topo.devices.keys().next().copied();
+        if let Some(path) = open {
+            app.open_path(path);
+        }
+        app.last_snapshot = format::save(&app.topo);
+        app
+    }
+
+    // -----------------------------------------------------------------------
+    // Служебные
+    // -----------------------------------------------------------------------
+
+    pub fn log_line(&mut self, s: impl Into<String>) {
+        let s = s.into();
+        self.log.push(s.clone());
+        if self.log.len() > 500 {
+            self.log.remove(0);
+        }
+        self.status = s;
+    }
+
+    pub fn select(&mut self, id: Option<DevId>) {
+        self.selected = id;
+        self.selected_link = None;
+        self.name_for = None;
+        if let Some(id) = id {
+            if let Some(d) = self.topo.device(id) {
+                self.name_buf = d.name.clone();
+                self.name_for = Some(id);
+                if let Some(ip) = d.ports.first().and_then(|p| p.ip) {
+                    self.ip_buf = ip.addr.to_string();
+                    self.mask_buf = ip.mask().to_string();
+                } else {
+                    self.ip_buf.clear();
+                    self.mask_buf = "255.255.255.0".to_string();
+                }
+                self.gw_buf = d.gateway.map(|g| g.to_string()).unwrap_or_default();
+                self.dns_buf = d.dns.map(|g| g.to_string()).unwrap_or_default();
+                self.voip_number = d.voip.number.clone();
+                self.voip_server = d
+                    .voip
+                    .registrar
+                    .map(|r| r.to_string())
+                    .unwrap_or_default();
+                self.voip_protocol = d.voip.protocol.clone();
+                self.voip_codec = d.voip.codec.clone();
+                if self.ping_src.is_none() {
+                    self.ping_src = Some(id);
+                }
+            }
+        } else {
+            self.name_buf.clear();
+            self.ip_buf.clear();
+            self.gw_buf.clear();
+            self.dns_buf.clear();
+        }
+    }
+
+    pub fn open_cli(&mut self, id: DevId) {
+        self.cli_dev = Some(id);
+        self.bottom_tab = BottomTab::Cli;
+        self.focus_cli = true;
+        if !self.sessions.contains_key(&id) {
+            let s = CliSession::new(&self.topo, id);
+            self.sessions.insert(id, s);
+        }
+        if !self.settings.show_bottom {
+            // нижняя панель скрыта — консоль устройства открываем отдельным окном
+            self.cli_window = Some(id);
+        }
+        if let Some(d) = self.topo.device(id) {
+            let name = d.name.clone();
+            self.log_line(format!("Открыта консоль {name}"));
+        }
+        self.select(Some(id));
+    }
+
+    fn reset_history(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.last_snapshot = format::save(&self.topo);
+        self.restoring = false;
+    }
+
+    /// Следит за изменениями топологии и складывает предыдущие состояния.
+    fn track_history(&mut self) {
+        let now = format::save(&self.topo);
+        if now == self.last_snapshot {
+            self.restoring = false;
+            return;
+        }
+        if !self.restoring {
+            self.undo_stack.push(self.last_snapshot.clone());
+            if self.undo_stack.len() > 60 {
+                self.undo_stack.remove(0);
+            }
+            self.redo_stack.clear();
+        }
+        self.last_snapshot = now;
+        self.restoring = false;
+    }
+
+    fn apply_snapshot(&mut self, text: String) {
+        match format::load(&text) {
+            Ok(topo) => {
+                self.topo = topo;
+                self.sessions.clear();
+                self.cli_dev = None;
+                self.dev_window = None;
+                self.dev_ui = None;
+                self.select(None);
+                self.dirty = true;
+                self.last_snapshot = text;
+                self.restoring = true;
+            }
+            Err(e) => self.log_line(format!("Не удалось восстановить состояние: {e}")),
+        }
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(prev) = self.undo_stack.pop() {
+            let current = format::save(&self.topo);
+            self.redo_stack.push(current);
+            self.apply_snapshot(prev);
+            self.log_line("Отменено".to_string());
+        } else {
+            self.log_line("История отмены пуста".to_string());
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(next) = self.redo_stack.pop() {
+            let current = format::save(&self.topo);
+            self.undo_stack.push(current);
+            self.apply_snapshot(next);
+            self.log_line("Повторено".to_string());
+        } else {
+            self.log_line("История повтора пуста".to_string());
+        }
+    }
+
+    pub fn duplicate_selected(&mut self) {
+        let Some(id) = self.selected else {
+            self.log_line("Выберите устройство для дублирования".to_string());
+            return;
+        };
+        let Some(src) = self.topo.device(id).cloned() else {
+            return;
+        };
+        let new_id = self
+            .topo
+            .add_device(src.kind, (src.pos.0 + 45.0, src.pos.1 + 45.0));
+        if let Some(dst) = self.topo.device_mut(new_id) {
+            *dst = src.clone();
+            dst.id = new_id;
+            dst.name = format!("{} copy", src.name);
+            dst.pos = (src.pos.0 + 45.0, src.pos.1 + 45.0);
+            dst.saved_config = None;
+        }
+        self.select(Some(new_id));
+        self.dirty = true;
+        self.log_line(format!("Создана копия {}", src.name));
+    }
+
+    fn random_index(&self, n: usize) -> usize {
+        if n == 0 {
+            return 0;
+        }
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as usize)
+            .unwrap_or(1);
+        seed % n
+    }
+
+    fn inject_link_fault(&mut self) {
+        if self.topo.links.is_empty() {
+            self.log_line("Нет связей для имитации обрыва".to_string());
+            return;
+        }
+        let i = self.random_index(self.topo.links.len());
+        let link = self.topo.links[i].clone();
+        for ep in [link.a, link.b] {
+            if let Some(d) = self.topo.device_mut(ep.dev) {
+                if let Some(p) = d.ports.get_mut(ep.port) {
+                    p.enabled = false;
+                }
+            }
+        }
+        self.dirty = true;
+        self.log_line(format!(
+            "Неисправность: обрыв связи {}:{} — {}:{}",
+            self.topo.device(link.a.dev).map(|d| d.name.clone()).unwrap_or_default(),
+            link.a.port + 1,
+            self.topo.device(link.b.dev).map(|d| d.name.clone()).unwrap_or_default(),
+            link.b.port + 1
+        ));
+    }
+
+    fn inject_vlan_fault(&mut self) {
+        let mut candidates: Vec<(DevId, usize)> = Vec::new();
+        for d in self.topo.devices.values() {
+            if d.kind.is_switch() {
+                for (i, p) in d.ports.iter().enumerate() {
+                    if matches!(p.mode, PortMode::Access(_)) {
+                        candidates.push((d.id, i));
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() {
+            self.log_line("Нет access-портов для VLAN-ошибки".to_string());
+            return;
+        }
+        let (id, port) = candidates[self.random_index(candidates.len())];
+        if let Some(d) = self.topo.device_mut(id) {
+            if let Some(p) = d.ports.get_mut(port) {
+                p.mode = PortMode::Access(999);
+                p.desc = "FAULT: wrong VLAN".to_string();
+            }
+            let name = d.name.clone();
+            self.log_line(format!("Неисправность: {name}:{} переведён в VLAN 999", port + 1));
+        }
+        self.dirty = true;
+    }
+
+    fn inject_route_fault(&mut self) {
+        let mut candidates: Vec<(DevId, usize)> = Vec::new();
+        for d in self.topo.devices.values() {
+            if d.kind.is_router() {
+                for (i, r) in d.routes.iter().enumerate() {
+                    if r.proto == RouteProto::Static && r.dest.prefix < 32 {
+                        candidates.push((d.id, i));
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() {
+            self.log_line("Нет статических маршрутов для удаления".to_string());
+            return;
+        }
+        let (id, idx) = candidates[self.random_index(candidates.len())];
+        if let Some(d) = self.topo.device_mut(id) {
+            if idx < d.routes.len() {
+                let r = d.routes.remove(idx);
+                let name = d.name.clone();
+                self.log_line(format!("Неисправность: {name}: удалён маршрут {}", r.dest));
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn new_topology(&mut self) {
+        self.topo = Topology::empty();
+        self.file = None;
+        self.sessions.clear();
+        self.cli_dev = None;
+        self.select(None);
+        self.zoom = 1.0;
+        self.pan = Vec2::new(60.0, 60.0);
+        self.anim = None;
+        self.dirty = false;
+        self.reset_history();
+        self.log_line("Создана новая топология");
+    }
+
+    pub fn load_iptv_demo(&mut self) {
+        self.topo = demo_iptv_topology();
+        self.file = None;
+        self.sessions.clear();
+        self.cli_dev = None;
+        self.select(None);
+        self.zoom = 1.0;
+        self.pan = Vec2::new(40.0, 10.0);
+        self.anim = None;
+        self.dirty = false;
+        self.reset_history();
+        self.log_line("Загружено IPTV-демо: Sumavision + VLAN 100".to_string());
+    }
+
+    pub fn load_wifi_demo(&mut self) {
+        self.topo = demo_wifi_topology();
+        self.file = None;
+        self.sessions.clear();
+        self.cli_dev = None;
+        self.select(None);
+        self.zoom = 1.0;
+        self.pan = Vec2::new(40.0, 10.0);
+        self.anim = None;
+        self.dirty = false;
+        self.reset_history();
+        self.log_line("Загружено Wi-Fi-демо: беспроводной маршрутизатор + WPA2".to_string());
+    }
+
+    pub fn load_bridge_demo(&mut self) {
+        self.topo = demo_bridge_topology();
+        self.file = None;
+        self.sessions.clear();
+        self.cli_dev = None;
+        self.select(None);
+        self.zoom = 1.0;
+        self.pan = Vec2::new(40.0, 10.0);
+        self.anim = None;
+        self.dirty = false;
+        self.reset_history();
+        self.log_line("Загружено Media Bridge демо: AP-мост к Wi-Fi Router".to_string());
+    }
+
+    pub fn load_demo(&mut self) {
+        self.topo = demo_topology();
+        self.file = None;
+        self.sessions.clear();
+        self.cli_dev = None;
+        self.select(None);
+        self.zoom = 1.0;
+        self.pan = Vec2::new(40.0, 10.0);
+        self.anim = None;
+        self.dirty = false;
+        self.reset_history();
+        self.fit_pending = true;
+        self.log_line("Демо-топология: VLAN, OSPF, ACL, GRE, IPsec, SNMP");
+    }
+
+    fn open_path(&mut self, path: PathBuf) {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match format::load(&text) {
+                Ok(topo) => {
+                    self.topo = topo;
+                    self.sessions.clear();
+                    self.cli_dev = None;
+                    self.file = Some(path.clone());
+                    self.select(None);
+                    self.reset_history();
+                    self.anim = None;
+                    self.dirty = false;
+                    self.fit_pending = true;
+                    self.log_line(format!("Открыт проект {}", path.display()));
+                }
+                Err(e) => self.log_line(format!("Ошибка загрузки: {e}")),
+            },
+            Err(e) => self.log_line(format!("Не удалось прочитать файл: {e}")),
+        }
+    }
+
+    fn save_path(&mut self, path: PathBuf) {
+        let text = format::save(&self.topo);
+        match std::fs::write(&path, text) {
+            Ok(_) => {
+                self.file = Some(path.clone());
+                self.dirty = false;
+                self.log_line(format!("Сохранено: {}", path.display()));
+            }
+            Err(e) => self.log_line(format!("Ошибка сохранения: {e}")),
+        }
+    }
+
+    fn save_current(&mut self) {
+        if let Some(p) = self.file.clone() {
+            self.save_path(p);
+        } else {
+            self.dialog = Dialog::SaveAs;
+            self.dialog_text = default_path(&self.topo.title).display().to_string();
+        }
+    }
+
+    fn add_device(&mut self, kind: DevKind) {
+        let center = canvas::s2w(self, self.canvas_rect, self.canvas_rect.center());
+        let pos = (center.x, center.y);
+        let id = self.topo.add_device(kind, pos);
+        self.dirty = true;
+        self.select(Some(id));
+        if let Some(d) = self.topo.device(id) {
+            self.log_line(format!("Добавлено: {} ({})", d.name, d.model()));
+        }
+        self.bottom_tab = BottomTab::Config;
+    }
+
+    fn delete_selected(&mut self) {
+        if let Some(id) = self.selected {
+            if let Some(d) = self.topo.device(id) {
+                let name = d.name.clone();
+                self.topo.remove_device(id);
+                self.sessions.remove(&id);
+                if self.cli_dev == Some(id) {
+                    self.cli_dev = None;
+                }
+                self.select(None);
+                self.dirty = true;
+                self.log_line(format!("Удалено устройство {name}"));
+            }
+        } else if let Some(lid) = self.selected_link {
+            self.topo.disconnect(lid);
+            self.selected_link = None;
+            self.dirty = true;
+            self.log_line("Связь удалена");
+        }
+    }
+
+    fn run_ping(&mut self, src: DevId, dst: Ipv4Addr) {
+        let res = engine::simulate_ping(&self.topo, src, dst, None);
+        let src_name = self
+            .topo
+            .device(src)
+            .map(|d| d.name.clone())
+            .unwrap_or_default();
+        let text = if res.success {
+            format!(
+                "PING {src_name} -> {dst}: успешно, {} шагов, {} мс{}",
+                res.hops.len(),
+                res.rtt_ms,
+                if res.encrypted { ", IPsec" } else { "" }
+            )
+        } else {
+            format!("PING {src_name} -> {dst}: ОШИБКА — {}", res.message)
+        };
+        self.pdu.push(text.clone());
+        if self.pdu.len() > 200 {
+            self.pdu.remove(0);
+        }
+        self.pdu_records.push(PduRecord {
+            text: text.clone(),
+            src: res.source,
+            dst: res.target.or(Some(dst)),
+            success: res.success,
+            rtt_ms: res.rtt_ms,
+            encrypted: res.encrypted,
+            hops: res
+                .hops
+                .iter()
+                .map(|h| {
+                    format!(
+                        "{} ({}){}",
+                        h.name,
+                        h.ip.map(|i| i.to_string()).unwrap_or_else(|| "—".to_string()),
+                        if h.note.is_empty() { String::new() } else { format!(" · {}", h.note) }
+                    )
+                })
+                .collect(),
+        });
+        if self.pdu_records.len() > 200 {
+            self.pdu_records.remove(0);
+        }
+        self.pdu_selected = Some(self.pdu_records.len().saturating_sub(1));
+        self.log_line(text);
+        self.anim = Some(Anim {
+            path: res.path.clone(),
+            t: 0.0,
+            success: res.success,
+            label: format!("ICMP -> {dst}"),
+        });
+        if res.success {
+            if let Some(session) = self.cli_dev.and_then(|d| self.sessions.get_mut(&d)) {
+                session.push(LineKind::Ok, format!("[PING] {src_name} -> {dst}: успешно"));
+            }
+        }
+    }
+
+    fn run_call(&mut self, src: DevId, number: &str) {
+        let res = engine::simulate_call(&self.topo, src, number);
+        let name = self
+            .topo
+            .device(src)
+            .map(|d| d.name.clone())
+            .unwrap_or_default();
+        let text = if res.success {
+            format!("CALL {name} → {number}: {}", res.message)
+        } else {
+            format!("CALL {name} → {number}: ОШИБКА — {}", res.message)
+        };
+        self.log_line(text.clone());
+        self.pdu.push(text.clone());
+        self.pdu_records.push(PduRecord {
+            text: text.clone(),
+            src: None,
+            dst: None,
+            success: res.success,
+            rtt_ms: 0,
+            encrypted: false,
+            hops: res
+                .path
+                .iter()
+                .filter_map(|id| self.topo.device(*id).map(|d| d.name.clone()))
+                .collect(),
+        });
+        if self.pdu_records.len() > 200 {
+            self.pdu_records.remove(0);
+        }
+        self.pdu_selected = Some(self.pdu_records.len().saturating_sub(1));
+        self.anim = Some(Anim {
+            path: res.path.clone(),
+            t: 0.0,
+            success: res.success,
+            label: format!("SIP/RTP → {number}"),
+        });
+        if let Some(session) = self.cli_dev.and_then(|d| self.sessions.get_mut(&d)) {
+            if res.success {
+                session.push(LineKind::Ok, res.message.clone());
+            } else {
+                session.push(LineKind::Error, res.message.clone());
+            }
+        }
+    }
+
+    fn fit_view(&mut self) {
+        if self.topo.devices.is_empty() {
+            self.zoom = 1.0;
+            self.pan = Vec2::new(60.0, 60.0);
+            return;
+        }
+        let (mut min, mut max) = (
+            egui::Pos2::new(f32::MAX, f32::MAX),
+            egui::Pos2::new(f32::MIN, f32::MIN),
+        );
+        for d in self.topo.devices.values() {
+            min.x = min.x.min(d.pos.0 - 60.0);
+            min.y = min.y.min(d.pos.1 - 50.0);
+            max.x = max.x.max(d.pos.0 + 60.0);
+            max.y = max.y.max(d.pos.1 + 60.0);
+        }
+        let avail = self.canvas_rect.size();
+        let w = (max.x - min.x).max(1.0);
+        let h = (max.y - min.y).max(1.0);
+        let z = ((avail.x - 40.0) / w)
+            .min((avail.y - 40.0) / h)
+            .clamp(0.3, 2.0);
+        self.zoom = z;
+        self.pan = Vec2::new(
+            (avail.x - w * z) / 2.0 - min.x * z,
+            (avail.y - h * z) / 2.0 - min.y * z,
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Цикл отрисовки
+    // -----------------------------------------------------------------------
+
+    fn tick(&mut self, ctx: &egui::Context) {
+        let dt = ctx.input(|i| i.stable_dt).min(0.08);
+        self.time += dt;
+        if let Some(anim) = &mut self.anim {
+            if !self.sim_paused {
+                let hops = anim.path.len().saturating_sub(1).max(1) as f32;
+                anim.t += dt * self.settings.anim_speed.max(0.2);
+                if anim.t > hops + 0.6 {
+                    self.anim = None;
+                }
+                ctx.request_repaint();
+            }
+        }
+        if self.theme_dirty {
+            theme::apply(
+                ctx,
+                self.settings.theme,
+                self.settings.accent,
+                self.settings.ui_scale,
+                self.settings.density,
+            );
+            self.settings.save();
+            self.theme_dirty = false;
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let (ctrl, shift, del, esc, f5, f6) = ctx.input(|i| {
+            (
+                i.modifiers.ctrl,
+                i.modifiers.shift,
+                i.key_pressed(egui::Key::Delete),
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::F5),
+                i.key_pressed(egui::Key::F6),
+            )
+        });
+        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::S)) {
+            self.save_current();
+        }
+        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::O)) {
+            self.dialog = Dialog::Open;
+            self.dialog_text = self.last_dir.display().to_string();
+        }
+        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::N)) {
+            self.new_topology();
+        }
+        if ctrl && !ctx.wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Z)) {
+                if shift { self.redo(); } else { self.undo(); }
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Y)) {
+                self.redo();
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::D)) {
+                self.duplicate_selected();
+            }
+        }
+        if del && !ctx.wants_keyboard_input() {
+            self.delete_selected();
+        }
+        if esc {
+            self.pending = None;
+        }
+        if f5 {
+            self.load_demo();
+        }
+        if f6 {
+            self.fit_view();
+        }
+    }
+
+    fn top_panel(&mut self, ctx: &egui::Context) {
+        let frame = Frame::new()
+            .fill(theme::surface())
+            .inner_margin(Margin::symmetric(12, 6))
+            .stroke(Stroke::new(1.0_f32, theme::border()));
+        egui::TopBottomPanel::top("menubar")
+            .frame(frame)
+            .show(ctx, |ui| {
+                egui::menu::bar(ui, |ui| {
+                    ui.menu_button("Файл", |ui| {
+                        if ui.button("Новая топология    Ctrl+N").clicked() {
+                            self.new_topology();
+                            ui.close_menu();
+                        }
+                        if ui.button("Открыть…            Ctrl+O").clicked() {
+                            self.dialog = Dialog::Open;
+                            self.dialog_text = self.last_dir.display().to_string();
+                            ui.close_menu();
+                        }
+                        if ui.button("Сохранить           Ctrl+S").clicked() {
+                            self.save_current();
+                            ui.close_menu();
+                        }
+                        if ui.button("Сохранить как…").clicked() {
+                            self.dialog = Dialog::SaveAs;
+                            self.dialog_text =
+                                default_path(&self.topo.title).display().to_string();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Демо-топология      F5").clicked() {
+                            self.load_demo();
+                            ui.close_menu();
+                        }
+                        if ui.button("IPTV-демо Sumavision").clicked() {
+                            self.load_iptv_demo();
+                            ui.close_menu();
+                        }
+                        if ui.button("Wi-Fi-демо: беспроводной маршрутизатор").clicked() {
+                            self.load_wifi_demo();
+                            ui.close_menu();
+                        }
+                        if ui.button("Media Bridge: AP-мост").clicked() {
+                            self.load_bridge_demo();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Выход").clicked() {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
+                    ui.menu_button("Правка", |ui| {
+                        if ui.button("Отменить           Ctrl+Z").clicked() {
+                            self.undo();
+                            ui.close_menu();
+                        }
+                        if ui.button("Повторить         Ctrl+Y").clicked() {
+                            self.redo();
+                            ui.close_menu();
+                        }
+                        if ui.button("Дублировать       Ctrl+D").clicked() {
+                            self.duplicate_selected();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Удалить выделенное  Del").clicked() {
+                            self.delete_selected();
+                            ui.close_menu();
+                        }
+                        if ui.button("Снять выделение").clicked() {
+                            self.select(None);
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button("Вид", |ui| {
+                        ui.checkbox(&mut self.settings.grid, "Сетка");
+                        ui.checkbox(&mut self.settings.labels, "Подписи устройств");
+                        ui.checkbox(&mut self.settings.ports, "Точки портов");
+                        ui.checkbox(&mut self.settings.curved_links, "Изогнутые связи");
+                        ui.separator();
+                        if ui.button("Внешний вид…").clicked() {
+                            self.dialog = Dialog::Settings;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Масштаб 100%").clicked() {
+                            self.zoom = 1.0;
+                            ui.close_menu();
+                        }
+                        if ui.button("Показать всё        F6").clicked() {
+                            self.fit_view();
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button("Инструменты", |ui| {
+                        if ui.button("Пинг…").clicked() {
+                            self.dialog = Dialog::Ping;
+                            ui.close_menu();
+                        }
+                        let has = self.selected.is_some();
+                        if ui
+                            .add_enabled(has, egui::Button::new("Открыть CLI"))
+                            .clicked()
+                        {
+                            if let Some(id) = self.selected {
+                                self.open_cli(id);
+                            }
+                            ui.close_menu();
+                        }
+                        if ui.button("Проверить связность всех ПК").clicked() {
+                            self.check_all_pcs();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        ui.menu_button("Неисправности", |ui| {
+                            if ui.button("Обрыв случайной связи").clicked() {
+                                self.inject_link_fault();
+                                ui.close_menu();
+                            }
+                            if ui.button("Случайная VLAN-ошибка").clicked() {
+                                self.inject_vlan_fault();
+                                ui.close_menu();
+                            }
+                            if ui.button("Удалить случайный маршрут").clicked() {
+                                self.inject_route_fault();
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Отменить последнюю (Ctrl+Z)").clicked() {
+                                self.undo();
+                                ui.close_menu();
+                            }
+                        });
+                        if ui.button("Сбросить анимацию").clicked() {
+                            self.anim = None;
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button("Справка", |ui| {
+                        if ui.button("Горячие клавиши и CLI").clicked() {
+                            self.dialog = Dialog::Help;
+                            ui.close_menu();
+                        }
+                        if ui.button("О программе").clicked() {
+                            self.dialog = Dialog::About;
+                            ui.close_menu();
+                        }
+                    });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{APP_NAME} {APP_VERSION}"))
+                                .small()
+                                .color(theme::muted()),
+                        );
+                    });
+                });
+                ui.separator();
+                self.toolbar(ui);
+            });
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            if ui.button("Новый").on_hover_text("Новая топология (Ctrl+N)").clicked() {
+                self.new_topology();
+            }
+            if ui
+                .button("Открыть")
+                .on_hover_text("Открыть проект .ept (Ctrl+O)")
+                .clicked()
+            {
+                self.dialog = Dialog::Open;
+                self.dialog_text = self.last_dir.display().to_string();
+            }
+            if ui.button("Сохранить").on_hover_text("Ctrl+S").clicked() {
+                self.save_current();
+            }
+            ui.separator();
+            ui.selectable_value(&mut self.tool, Tool::Select, "Выбор")
+                .on_hover_text("Перемещение устройств и выделение");
+            ui.selectable_value(&mut self.tool, Tool::Connect, "Кабель")
+                .on_hover_text("Соединить два устройства");
+            ui.selectable_value(&mut self.tool, Tool::Delete, "Удалить")
+                .on_hover_text("Удалить устройство или связь");
+
+            if self.tool == Tool::Connect {
+                let cur = self.cable.title_ru();
+                egui::ComboBox::from_id_salt("cable_type")
+                    .selected_text(cur)
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.cable,
+                            CableType::Straight,
+                            "Прямой кабель",
+                        );
+                        ui.selectable_value(
+                            &mut self.cable,
+                            CableType::Crossover,
+                            "Кросс-кабель",
+                        );
+                        ui.selectable_value(
+                            &mut self.cable,
+                            CableType::Fiber,
+                            "Оптический патч-корд",
+                        );
+                    });
+            }
+            ui.separator();
+            if ui.button("-").clicked() {
+                self.zoom = (self.zoom * 0.85).clamp(0.3, 2.5);
+            }
+            ui.label(format!("{:.0}%", self.zoom * 100.0));
+            if ui.button("+").clicked() {
+                self.zoom = (self.zoom * 1.15).clamp(0.3, 2.5);
+            }
+            if ui.button("Вписать").on_hover_text("Показать всё (F6)").clicked() {
+                self.fit_view();
+            }
+            ui.separator();
+            let mut sim = self.simulation;
+            if ui.checkbox(&mut sim, "Симуляция").changed() {
+                self.simulation = sim;
+                self.log_line(if sim {
+                    "Режим симуляции: пакеты анимируются"
+                } else {
+                    "Режим реального времени"
+                });
+            }
+            if self.simulation && ui.button("Пауза").clicked() {
+                self.sim_paused = !self.sim_paused;
+            }
+            if ui.button("Пинг…").clicked() {
+                self.dialog = Dialog::Ping;
+            }
+            if ui
+                .button("Вид")
+                .on_hover_text("Тема, акцент, масштаб, сетка, подписи")
+                .clicked()
+            {
+                self.dialog = Dialog::Settings;
+            }
+        });
+    }
+
+    fn check_all_pcs(&mut self) {
+        let pcs: Vec<DevId> = self
+            .topo
+            .devices
+            .values()
+            .filter(|d| d.kind.is_end_device())
+            .map(|d| d.id)
+            .collect();
+        if pcs.len() < 2 {
+            self.log_line("Для проверки нужно минимум два конечных устройства");
+            return;
+        }
+        let ip_of = |id: DevId, topo: &Topology| -> Option<Ipv4Addr> {
+            topo.device(id)
+                .and_then(|d| d.ports.iter().find_map(|p| p.ip.map(|n| n.addr)))
+        };
+        let (a, b) = (pcs[0], pcs[1]);
+        if let Some(ipb) = ip_of(b, &self.topo) {
+            let _ = ip_of(a, &self.topo);
+            self.run_ping(a, ipb);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Палитра
+    // -----------------------------------------------------------------------
+
+    fn palette(&mut self, ctx: &egui::Context) {
+        let frame = Frame::new()
+            .fill(theme::surface())
+            .inner_margin(Margin::symmetric(12, 10))
+            .stroke(Stroke::new(1.0_f32, theme::border()));
+        egui::SidePanel::left("palette")
+            .frame(frame)
+            .exact_width(232.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Оборудование NTS")
+                        .small()
+                        .strong()
+                        .color(theme::muted()),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for cat in Category::all() {
+                        let short = match cat {
+                            Category::Routers => "Маршр.",
+                            Category::Switches => "Комм.",
+                            Category::Wireless => "Wi-Fi",
+                            Category::EndDevices => "ПК",
+                            Category::Telephony => "Тел.",
+                            Category::Iot => "IoT",
+                            Category::Iptv => "IPTV",
+                        };
+                        ui.selectable_value(&mut self.palette_cat, cat, short);
+                    }
+                });
+                ui.add_space(4.0);
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("palette_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let kinds: Vec<DevKind> = DevKind::ALL
+                            .iter()
+                            .copied()
+                            .filter(|k| k.category() == self.palette_cat)
+                            .collect();
+                        for kind in kinds {
+                            if self.palette_tile(ui, kind) {
+                                self.add_device(kind);
+                            }
+                        }
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.label(
+                            RichText::new(
+                                "Совет: выберите «Кабель», затем щёлкните по двум устройствам — соединение создастся автоматически.",
+                            )
+                            .small()
+                            .color(theme::muted()),
+                        );
+                    });
+            });
+    }
+
+    fn palette_tile(&self, ui: &mut Ui, kind: DevKind) -> bool {
+        let w = ui.available_width();
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 54.0), Sense::click());
+        let p = ui.painter();
+        let bg = if resp.hovered() {
+            theme::panel3()
+        } else {
+            theme::panel2()
+        };
+        p.rect_filled(rect, egui::CornerRadius::same(6), bg);
+        if resp.hovered() {
+            p.rect_stroke(
+                rect,
+                egui::CornerRadius::same(6),
+                Stroke::new(1.0_f32, theme::accent()),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let icon_rect = egui::Rect::from_center_size(
+            egui::Pos2::new(rect.left() + 30.0, rect.center().y),
+            Vec2::new(58.0, 44.0),
+        );
+        icons::palette_icon(p, icon_rect, kind);
+        p.text(
+            egui::Pos2::new(rect.left() + 62.0, rect.center().y - 8.0),
+            Align2::LEFT_CENTER,
+            kind.model(),
+            FontId::proportional(13.0),
+            theme::text(),
+        );
+        p.text(
+            egui::Pos2::new(rect.left() + 62.0, rect.center().y + 8.0),
+            Align2::LEFT_CENTER,
+            kind.title_ru(),
+            FontId::proportional(10.0),
+            theme::muted(),
+        );
+        resp.on_hover_text(kind.title_ru()).clicked()
+    }
+
+    // -----------------------------------------------------------------------
+    // Инспектор
+    // -----------------------------------------------------------------------
+
+    fn inspector(&mut self, ctx: &egui::Context) {
+        let frame = Frame::new()
+            .fill(theme::surface())
+            .inner_margin(Margin::symmetric(12, 10))
+            .stroke(Stroke::new(1.0_f32, theme::border()));
+        egui::SidePanel::right("inspector")
+            .frame(frame)
+            .default_width(338.0)
+            .min_width(280.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("insp_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if let Some(id) = self.selected {
+                            self.inspector_device(ui, id);
+                        } else if let Some(lid) = self.selected_link {
+                            self.inspector_link(ui, lid);
+                        } else {
+                            self.inspector_empty(ui);
+                        }
+                    });
+            });
+    }
+
+    fn inspector_empty(&mut self, ui: &mut Ui) {
+        ui.label(
+            RichText::new("Инспектор")
+                .small()
+                .strong()
+                .color(theme::muted()),
+        );
+        ui.add_space(6.0);
+        ui.label("Устройство не выбрано.");
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "Добавьте оборудование из палитры слева. Затем:\n\
+                 • «Кабель» — соедините порты;\n\
+                 • двойной клик — консоль CLI;\n\
+                 • Del — удалить выделенное.",
+            )
+            .small()
+            .color(theme::muted()),
+        );
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(
+            RichText::new("Топология")
+                .small()
+                .strong()
+                .color(theme::muted()),
+        );
+        let mut title = self.topo.title.clone();
+        if ui
+            .add(egui::TextEdit::singleline(&mut title).desired_width(f32::INFINITY))
+            .changed()
+        {
+            self.topo.title = title;
+            self.dirty = true;
+        }
+        let (devs, links) = self.topo.stats();
+        ui.label(format!("Устройств: {devs}   связей: {links}"));
+        ui.add_space(6.0);
+        ui.label(RichText::new("Легенда").small().strong().color(theme::muted()));
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(18.0, 8.0), Sense::hover());
+            ui.painter().line_segment(
+                [r.left_center(), r.right_center()],
+                Stroke::new(2.5_f32, icons::cable_color(CableType::Straight)),
+            );
+            ui.label(RichText::new("медь").small().color(theme::muted()));
+            let (r, _) = ui.allocate_exact_size(Vec2::new(18.0, 8.0), Sense::hover());
+            ui.painter().line_segment(
+                [r.left_center(), r.right_center()],
+                Stroke::new(2.5_f32, icons::cable_color(CableType::Crossover)),
+            );
+            ui.label(RichText::new("кросс").small().color(theme::muted()));
+            let (r, _) = ui.allocate_exact_size(Vec2::new(18.0, 8.0), Sense::hover());
+            ui.painter().line_segment(
+                [r.left_center(), r.right_center()],
+                Stroke::new(2.5_f32, icons::cable_color(CableType::Fiber)),
+            );
+            ui.label(RichText::new("оптика").small().color(theme::muted()));
+            let (r, _) = ui.allocate_exact_size(Vec2::new(18.0, 8.0), Sense::hover());
+            let (l, rr) = (r.left_center(), r.right_center());
+            let mid = egui::pos2((l.x + rr.x) / 2.0, l.y);
+            ui.painter().line_segment([l, egui::pos2(mid.x - 3.0, mid.y)], Stroke::new(2.5_f32, theme::ok()));
+            ui.painter().line_segment([egui::pos2(mid.x + 3.0, mid.y), rr], Stroke::new(2.5_f32, theme::ok()));
+            ui.label(RichText::new("Wi-Fi").small().color(theme::muted()));
+        });
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(
+                "Клавиши: F5 — демо, F6 — вписать, Ctrl+S — сохранить, TAB в CLI — автодополнение.",
+            )
+            .small()
+            .color(theme::muted()),
+        );
+    }
+
+    fn inspector_link(&mut self, ui: &mut Ui, lid: LinkId) {
+        let Some(link) = self.topo.links.iter().find(|l| l.id == lid).cloned() else {
+            self.selected_link = None;
+            return;
+        };
+        ui.label(RichText::new("СВЯЗЬ").small().strong().color(theme::muted()));
+        let desc = |ep: Endpoint, topo: &Topology| -> String {
+            match topo.device(ep.dev) {
+                Some(d) => format!(
+                    "{} · {}",
+                    d.name,
+                    d.ports.get(ep.port).map(|p| p.name.clone()).unwrap_or_default()
+                ),
+                None => "?".to_string(),
+            }
+        };
+        let a = desc(link.a, &self.topo);
+        let b = desc(link.b, &self.topo);
+        ui.label(format!("{a}  ↔  {b}"));
+        ui.label(format!("Кабель: {}", link.cable.title_ru()));
+        if link.cable == CableType::Straight {
+            ui.label(
+                RichText::new("Обычно используется между ПК и коммутатором.")
+                    .small()
+                    .color(theme::muted()),
+            );
+        }
+        ui.add_space(6.0);
+        if ui.button("Удалить связь").clicked() {
+            self.topo.disconnect(lid);
+            self.selected_link = None;
+            self.dirty = true;
+            self.log_line("Связь удалена");
+        }
+    }
+
+    fn inspector_device(&mut self, ui: &mut Ui, id: DevId) {
+        let Some(dev) = self.topo.device(id).cloned() else {
+            self.selected = None;
+            return;
+        };
+        let accent = icons::accent(dev.kind);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(dev.model()).size(17.0).strong().color(accent));
+            ui.label(
+                RichText::new(dev.kind.title_ru())
+                    .small()
+                    .color(theme::muted()),
+            );
+        });
+        ui.add_space(2.0);
+        let badge = device::service_badge(&dev);
+        if !badge.is_empty() {
+            ui.label(RichText::new(badge).small().color(theme::ok()));
+        }
+        if dev.kind.is_iot() {
+            ui.label(
+                RichText::new(if dev.iot.registered {
+                    format!(
+                        "IoT: зарегистрировано ({}), состояние {}",
+                        dev.iot.thing, dev.iot.state
+                    )
+                } else {
+                    "IoT: не зарегистрировано".to_string()
+                })
+                .small()
+                .color(if dev.iot.registered { theme::ok() } else { theme::muted() }),
+            );
+        }
+
+        ui.horizontal(|ui| {
+            ui.label("Имя:");
+            let resp =
+                ui.add(egui::TextEdit::singleline(&mut self.name_buf).desired_width(150.0));
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button("OK").clicked() || (resp.lost_focus() && enter) {
+                let new_name = self.name_buf.trim().to_string();
+                if !new_name.is_empty() {
+                    let dup = self
+                        .topo
+                        .devices
+                        .values()
+                        .any(|d| d.id != id && d.name.eq_ignore_ascii_case(&new_name));
+                    if dup {
+                        self.log_line("Имя уже занято");
+                    } else {
+                        if let Some(d) = self.topo.device_mut(id) {
+                            d.name = new_name.clone();
+                        }
+                        self.dirty = true;
+                        self.log_line(format!("Устройство переименовано: {new_name}"));
+                    }
+                }
+            }
+        });
+
+        ui.horizontal(|ui| {
+            if ui.button("Консоль").clicked() {
+                self.open_cli(id);
+            }
+            if ui.button("Удалить").clicked() {
+                self.delete_selected();
+            }
+        });
+        ui.add_space(4.0);
+
+        ui.group(|ui| {
+            ui.label(
+                RichText::new("Проверка связи")
+                    .small()
+                    .strong()
+                    .color(theme::muted()),
+            );
+            ui.horizontal(|ui| {
+                ui.label("IP:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.ping_dst)
+                        .hint_text("192.168.20.10")
+                        .desired_width(140.0),
+                );
+                if ui.button("Ping").clicked() {
+                    if let Some(ip) = parse_ip(&self.ping_dst) {
+                        self.run_ping(id, ip);
+                    } else {
+                        self.log_line("Введите корректный IP-адрес");
+                    }
+                }
+            });
+        });
+
+        if dev.kind.is_end_device() {
+            ui.add_space(6.0);
+            ui.group(|ui| {
+                ui.label(
+                    RichText::new("IP-КОНФИГУРАЦИЯ")
+                        .small()
+                        .strong()
+                        .color(theme::muted()),
+                );
+                egui::Grid::new("ipcfg")
+                    .num_columns(2)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("IP-адрес");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.ip_buf).desired_width(150.0),
+                        );
+                        ui.end_row();
+                        ui.label("Маска");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.mask_buf).desired_width(150.0),
+                        );
+                        ui.end_row();
+                        ui.label("Шлюз");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.gw_buf).desired_width(150.0),
+                        );
+                        ui.end_row();
+                        ui.label("DNS");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.dns_buf).desired_width(150.0),
+                        );
+                        ui.end_row();
+                    });
+                if ui.button("Применить IP").clicked() {
+                    self.apply_pc_ip(id);
+                }
+            });
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(RichText::new("ПОРТЫ").small().strong().color(theme::muted()));
+        egui::Grid::new("ports")
+            .striped(true)
+            .num_columns(4)
+            .spacing([6.0, 3.0])
+            .show(ui, |ui| {
+                ui.label(RichText::new("Порт").small().color(theme::muted()));
+                ui.label(RichText::new("Режим").small().color(theme::muted()));
+                ui.label(RichText::new("IP / VLAN").small().color(theme::muted()));
+                ui.label(RichText::new("Линк").small().color(theme::muted()));
+                ui.end_row();
+                let mut toggles: Vec<(usize, bool)> = Vec::new();
+                for (i, p) in dev.ports.iter().enumerate() {
+                    let linked = self.topo.link_at_port(id, i).is_some();
+                    ui.label(RichText::new(&p.name).monospace().size(11.5));
+                    let mode = match &p.mode {
+                        PortMode::Routed => "routed".to_string(),
+                        PortMode::Access(v) => format!("access {v}"),
+                        PortMode::Trunk { .. } => "trunk".to_string(),
+                    };
+                    ui.label(RichText::new(mode).size(11.0));
+                    let ip = p
+                        .ip
+                        .map(|n| n.addr.to_string())
+                        .or_else(|| match &p.mode {
+                            PortMode::Access(v) => Some(format!("VLAN {v}")),
+                            PortMode::Trunk { native, .. } => Some(format!("trunk {native}")),
+                            PortMode::Routed => None,
+                        })
+                        .unwrap_or_else(|| "—".to_string());
+                    ui.label(RichText::new(ip).size(11.0));
+                    let mut en = p.enabled;
+                    if ui
+                        .add(egui::Checkbox::without_text(&mut en))
+                        .on_hover_text(if linked { "link up" } else { "нет связи" })
+                        .changed()
+                    {
+                        toggles.push((i, en));
+                    }
+                    ui.end_row();
+                }
+                for (i, en) in toggles {
+                    if let Some(d) = self.topo.device_mut(id) {
+                        d.ports[i].enabled = en;
+                    }
+                    self.dirty = true;
+                }
+            });
+
+        if dev.kind.supports_switchport() {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Назначение VLAN на портах")
+                    .small()
+                    .strong()
+                    .color(theme::muted()),
+            );
+            ui.horizontal(|ui| {
+                ui.label("Новый VLAN:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_vlan)
+                        .desired_width(60.0)
+                        .hint_text("100"),
+                );
+                if ui.button("Создать").clicked() {
+                    match self.new_vlan.trim().parse::<u16>() {
+                        Ok(v) if (1..=4094).contains(&v) => {
+                            if let Some(d) = self.topo.device_mut(id) {
+                                d.ensure_vlan(v);
+                            }
+                            self.dirty = true;
+                            self.log_line(format!("VLAN {v} создан"));
+                            self.new_vlan.clear();
+                        }
+                        _ => self.log_line("VLAN: число 1-4094"),
+                    }
+                }
+            });
+            let vlan_ids: Vec<u16> = dev.vlans.keys().copied().collect();
+            let mut changes: Vec<(usize, PortMode)> = Vec::new();
+            egui::Grid::new("vlan_ports")
+                .num_columns(2)
+                .striped(true)
+                .spacing([6.0, 2.0])
+                .show(ui, |ui| {
+                    for (i, p) in dev.ports.iter().enumerate() {
+                        ui.label(RichText::new(&p.name).monospace().size(11.0));
+                        let cur = match &p.mode {
+                            PortMode::Routed => "routed".to_string(),
+                            PortMode::Access(v) => format!("VLAN {v}"),
+                            PortMode::Trunk { native, .. } => {
+                                format!("trunk (native {native})")
+                            }
+                        };
+                        let mut chosen: Option<PortMode> = None;
+                        egui::ComboBox::from_id_salt(("vlan_port", id, i))
+                            .selected_text(cur)
+                            .width(160.0)
+                            .show_ui(ui, |ui| {
+                                for v in &vlan_ids {
+                                    let sel =
+                                        matches!(&p.mode, PortMode::Access(x) if x == v);
+                                    if ui.selectable_label(sel, format!("VLAN {v}")).clicked() {
+                                        chosen = Some(PortMode::Access(*v));
+                                        ui.close_menu();
+                                    }
+                                }
+                                if ui.selectable_label(p.is_l3(), "routed").clicked() {
+                                    chosen = Some(PortMode::Routed);
+                                    ui.close_menu();
+                                }
+                                if ui.selectable_label(p.mode.is_trunk(), "trunk").clicked() {
+                                    chosen = Some(PortMode::Trunk {
+                                        native: 1,
+                                        allowed: vlan_ids.clone(),
+                                    });
+                                    ui.close_menu();
+                                }
+                            });
+                        if let Some(m) = chosen {
+                            changes.push((i, m));
+                        }
+                        ui.end_row();
+                    }
+                });
+            for (i, m) in changes {
+                if let Some(d) = self.topo.device_mut(id) {
+                    d.ports[i].mode = m.clone();
+                    if m != PortMode::Routed {
+                        d.ports[i].ip = None;
+                    }
+                }
+                self.dirty = true;
+                self.log_line(format!("Порт изменён: VLAN-режим"));
+            }
+        }
+
+        let mut conns: Vec<(String, String)> = Vec::new();
+        for (i, p) in dev.ports.iter().enumerate() {
+            if let Some(l) = self.topo.link_at_port(id, i) {
+                let (od, op) = if l.a.dev == id {
+                    (l.b.dev, l.b.port)
+                } else {
+                    (l.a.dev, l.a.port)
+                };
+                if let Some(other) = self.topo.device(od) {
+                    conns.push((
+                        p.name.clone(),
+                        format!(
+                            "{}:{}",
+                            other.name,
+                            other
+                                .ports
+                                .get(op)
+                                .map(|q| q.name.clone())
+                                .unwrap_or_default()
+                        ),
+                    ));
+                }
+            }
+        }
+        if !conns.is_empty() {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Подключения")
+                    .small()
+                    .strong()
+                    .color(theme::muted()),
+            );
+            for (local, peer) in conns {
+                ui.label(
+                    RichText::new(format!("{local} → {peer}"))
+                        .monospace()
+                        .size(11.0)
+                        .color(theme::ok()),
+                );
+            }
+        }
+
+        if !dev.vlans.is_empty() {
+            ui.add_space(6.0);
+            let header = format!("VLAN ({})", dev.vlans.len());
+            egui::CollapsingHeader::new(header)
+                .default_open(false)
+                .show(ui, |ui| {
+                    for (vid, v) in &dev.vlans {
+                        let ip = v.ip.map(|n| n.addr.to_string()).unwrap_or_default();
+                        ui.label(
+                            RichText::new(format!("{vid:>4}  {:<16} {}", v.name, ip))
+                                .monospace()
+                                .size(11.5),
+                        );
+                    }
+                });
+        }
+
+        if dev.kind.supports_routing() {
+            ui.add_space(6.0);
+            let ospf = engine::ospf_routes(&self.topo, id);
+            let rip = if dev.kind.supports_routing() {
+                engine::rip_routes(&self.topo, id)
+            } else {
+                Vec::new()
+            };
+            let header = format!(
+                "Маршруты ({} + OSPF {} + RIP {})",
+                dev.routes.len(),
+                ospf.len(),
+                rip.len()
+            );
+            egui::CollapsingHeader::new(header)
+                .default_open(false)
+                .show(ui, |ui| {
+                    for (net, iface) in dev.connected_nets() {
+                        ui.label(
+                            RichText::new(format!("C  {:<18} {}", net.network_str(), iface))
+                                .monospace()
+                                .size(11.0),
+                        );
+                    }
+                    for r in &dev.routes {
+                        ui.label(
+                            RichText::new(format!(
+                                "S  {:<18} via {}",
+                                r.dest.network_str(),
+                                r.via
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_else(|| "iface".to_string())
+                            ))
+                            .monospace()
+                            .size(11.0),
+                        );
+                    }
+                    for r in ospf {
+                        ui.label(
+                            RichText::new(format!(
+                                "O  {:<18} via {}",
+                                r.dest.network_str(),
+                                r.via
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_default()
+                            ))
+                            .monospace()
+                            .size(11.0),
+                        );
+                    }
+                    for r in rip {
+                        ui.label(
+                            RichText::new(format!(
+                                "R  {:<18} via {}",
+                                r.dest.network_str(),
+                                r.via
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_default()
+                            ))
+                            .monospace()
+                            .size(11.0),
+                        );
+                    }
+                });
+        }
+
+        ui.add_space(6.0);
+        egui::CollapsingHeader::new("Сервисы и безопасность")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.label(format!(
+                    "OSPF: {}   RIP: {}   STP: {}   SNMP: {}",
+                    if dev.ospf.enabled { "вкл" } else { "выкл" },
+                    if dev.rip.enabled { "вкл" } else { "выкл" },
+                    if dev.stp.enabled { "вкл" } else { "выкл" },
+                    if dev.snmp.enabled { "вкл" } else { "выкл" }
+                ));
+                ui.label(format!(
+                    "ACL: {}   Туннели: {}   Crypto maps: {}",
+                    dev.acls.len(),
+                    dev.tunnels.len(),
+                    dev.ipsec.maps.len()
+                ));
+                for a in &dev.acls {
+                    ui.label(
+                        RichText::new(format!("• {} ({})", a.name, a.kind_ru())).size(11.0),
+                    );
+                }
+                for t in &dev.tunnels {
+                    ui.label(
+                        RichText::new(format!(
+                            "• tunnel{}: {} -> {}",
+                            t.id,
+                            t.source
+                                .map(|x| x.to_string())
+                                .unwrap_or_else(|| "?".to_string()),
+                            t.dest
+                                .map(|x| x.to_string())
+                                .unwrap_or_else(|| "?".to_string())
+                        ))
+                        .size(11.0),
+                    );
+                }
+                for m in &dev.ipsec.maps {
+                    ui.label(
+                        RichText::new(format!(
+                            "• crypto map {} {} peer {}",
+                            m.name, m.seq, m.peer
+                        ))
+                        .size(11.0),
+                    );
+                }
+            });
+
+        if dev.kind.is_phone() {
+            ui.add_space(6.0);
+            ui.group(|ui| {
+                ui.label(
+                    RichText::new("IP-ТЕЛЕФОНИЯ")
+                        .small()
+                        .strong()
+                        .color(theme::muted()),
+                );
+                egui::Grid::new("voipcfg")
+                    .num_columns(2)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("Номер");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.voip_number)
+                                .desired_width(120.0),
+                        );
+                        ui.end_row();
+                        ui.label("Протокол");
+                        egui::ComboBox::from_id_salt("voipproto")
+                            .selected_text(self.voip_protocol.to_uppercase())
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.voip_protocol,
+                                    "sip".to_string(),
+                                    "SIP",
+                                );
+                                ui.selectable_value(
+                                    &mut self.voip_protocol,
+                                    "sccp".to_string(),
+                                    "SCCP",
+                                );
+                            });
+                        ui.end_row();
+                        ui.label("SIP-сервер");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.voip_server)
+                                .desired_width(120.0)
+                                .hint_text("192.168.20.5"),
+                        );
+                        ui.end_row();
+                        ui.label("Кодек");
+                        egui::ComboBox::from_id_salt("voipcodec")
+                            .selected_text(self.voip_codec.to_uppercase())
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.voip_codec,
+                                    "g711".to_string(),
+                                    "G.711",
+                                );
+                                ui.selectable_value(
+                                    &mut self.voip_codec,
+                                    "g729".to_string(),
+                                    "G.729",
+                                );
+                            });
+                        ui.end_row();
+                    });
+                ui.horizontal(|ui| {
+                    if ui.button("Применить").clicked() {
+                        let num = self.voip_number.trim().to_string();
+                        let reg = parse_ip(&self.voip_server);
+                        let proto = self.voip_protocol.clone();
+                        let codec = self.voip_codec.clone();
+                        if let Some(d) = self.topo.device_mut(id) {
+                            d.voip.number = num;
+                            d.voip.registrar = reg;
+                            d.voip.protocol = proto;
+                            d.voip.codec = codec;
+                            d.voip.registered = false;
+                        }
+                        self.dirty = true;
+                        self.log_line("Параметры IP-телефона обновлены");
+                    }
+                    if ui.button("Зарегистрировать").clicked() {
+                        let reg = parse_ip(&self.voip_server);
+                        let num = self.voip_number.trim().to_string();
+                        match reg {
+                            Some(ip) => {
+                                let pbx_ok = self.topo.devices.values().any(|d| {
+                                    d.kind.is_pbx()
+                                        && d.l3_ifaces().iter().any(|(_, n)| n.addr == ip)
+                                });
+                                if !pbx_ok {
+                                    self.log_line(format!("АТС {ip} не найдена"));
+                                } else if num.is_empty() {
+                                    self.log_line("Сначала задайте номер");
+                                } else {
+                                    if let Some(d) = self.topo.device_mut(id) {
+                                        d.voip.registered = true;
+                                    }
+                                    self.log_line(format!(
+                                        "{} зарегистрирован на {ip}, номер {num}",
+                                        dev.name
+                                    ));
+                                }
+                            }
+                            None => self.log_line("Укажите корректный SIP-сервер"),
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Позвонить:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.call_target)
+                            .desired_width(80.0)
+                            .hint_text("102"),
+                    );
+                    if ui.button("Вызов").clicked() {
+                        let num = self.call_target.trim().to_string();
+                        if num.is_empty() {
+                            self.log_line("Укажите номер абонента");
+                        } else {
+                            self.run_call(id, &num);
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new(if dev.voip.registered {
+                        "Статус: зарегистрирован"
+                    } else {
+                        "Статус: не зарегистрирован"
+                    })
+                    .small()
+                    .color(if dev.voip.registered {
+                        theme::ok()
+                    } else {
+                        theme::warn()
+                    }),
+                );
+            });
+        }
+
+        if dev.kind.is_pbx() {
+            ui.add_space(6.0);
+            ui.group(|ui| {
+                ui.label(
+                    RichText::new("АТС (SIP-регистратор)")
+                        .small()
+                        .strong()
+                        .color(theme::muted()),
+                );
+                let ip = dev.connected_nets().first().map(|(n, _)| n.addr);
+                match ip {
+                    Some(ip) => {
+                        ui.label(format!("Адрес АТС: {ip}"));
+                        let dir = engine::phone_directory(&self.topo, ip);
+                        ui.label(format!("Абонентов: {}", dir.len()));
+                        for (num, p_ip, name) in dir.iter().take(8) {
+                            ui.label(
+                                RichText::new(format!("{num:<5} {p_ip:<15} {name}"))
+                                    .monospace()
+                                    .size(11.0),
+                            );
+                        }
+                    }
+                    None => {
+                        ui.label("Задайте IP-адрес порту АТС");
+                    }
+                }
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.ext_num)
+                            .desired_width(60.0)
+                            .hint_text("103"),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.ext_ip)
+                            .desired_width(120.0)
+                            .hint_text("IP телефона"),
+                    );
+                    if ui.button("Добавить абонента").clicked() {
+                        let num = self.ext_num.trim().to_string();
+                        if let (false, Some(ip)) = (num.is_empty(), parse_ip(&self.ext_ip)) {
+                            if let Some(d) = self.topo.device_mut(id) {
+                                d.pbx.extensions.retain(|(n, _)| n != &num);
+                                d.pbx.extensions.push((num.clone(), ip));
+                            }
+                            self.dirty = true;
+                            self.log_line(format!("Абонент {num} → {ip}"));
+                        } else {
+                            self.log_line("Нужны номер и IP абонента");
+                        }
+                    }
+                });
+            });
+        }
+
+        if dev.kind.is_iot() {
+            ui.add_space(6.0);
+            ui.group(|ui| {
+                ui.label(
+                    RichText::new("IoT-УСТРОЙСТВО")
+                        .small()
+                        .strong()
+                        .color(theme::muted()),
+                );
+                let what = match dev.kind {
+                    DevKind::IotCamera => "камера (видеонаблюдение)",
+                    DevKind::IotSensor => "датчик температуры/влажности",
+                    DevKind::IotThermostat => "термостат",
+                    DevKind::IotLight => "умная лампа",
+                    _ => "IoT",
+                };
+                ui.label(format!("Тип: {what}"));
+                ui.label("Протоколы: MQTT · HTTP · CoAP (учебная модель)");
+                if !dev.program.is_empty() {
+                    ui.label(
+                        RichText::new("Есть программа устройства")
+                            .small()
+                            .color(theme::ok()),
+                    );
+                }
+            });
+        }
+
+        if dev.kind.is_programmable() {
+            ui.add_space(6.0);
+            if ui.button("Открыть программу").clicked() {
+                self.bottom_tab = BottomTab::Program;
+            }
+        }
+
+        ui.add_space(8.0);
+        if ui
+            .button("Открыть устройство (GUI)")
+            .on_hover_text("Physical / Config / Desktop / Services / CLI / Attributes")
+            .clicked()
+        {
+            device::open(self, id);
+        }
+        if ui.button("Открыть конфигурацию").clicked() {
+            self.cli_dev = Some(id);
+            self.bottom_tab = BottomTab::Config;
+        }
+    }
+
+    fn apply_pc_ip(&mut self, id: DevId) {
+        let ip = parse_ip(&self.ip_buf);
+        let prefix = cli::parse_prefix(&self.mask_buf);
+        let gw = if self.gw_buf.trim().is_empty() {
+            Some(None)
+        } else {
+            parse_ip(&self.gw_buf).map(Some)
+        };
+        let dns = if self.dns_buf.trim().is_empty() {
+            Some(None)
+        } else {
+            parse_ip(&self.dns_buf).map(Some)
+        };
+        let (Some(ip), Some(prefix), Some(gw), Some(dns)) = (ip, prefix, gw, dns) else {
+            self.log_line("Проверьте IP/маску/шлюз");
+            return;
+        };
+        if let Some(d) = self.topo.device_mut(id) {
+            if let Some(p) = d.ports.first_mut() {
+                p.ip = Some(Ipv4Net::new(ip, prefix));
+                p.mode = PortMode::Routed;
+            }
+            d.gateway = gw;
+            d.dns = dns;
+        }
+        self.dirty = true;
+        self.log_line(format!("{ip}/{prefix} применён"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Нижняя панель
+    // -----------------------------------------------------------------------
+
+    fn bottom_panel(&mut self, ctx: &egui::Context) {
+        let frame = Frame::new()
+            .fill(theme::surface())
+            .inner_margin(Margin::symmetric(10, 6))
+            .stroke(Stroke::new(1.0_f32, theme::border()));
+        egui::TopBottomPanel::bottom("console")
+            .frame(frame)
+            .exact_height(280.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.bottom_tab, BottomTab::Cli, "CLI");
+                    ui.selectable_value(&mut self.bottom_tab, BottomTab::Config, "Конфигурация");
+                    ui.selectable_value(&mut self.bottom_tab, BottomTab::Program, "Программа");
+                    ui.selectable_value(&mut self.bottom_tab, BottomTab::Log, "Журнал");
+                    ui.selectable_value(
+                        &mut self.bottom_tab,
+                        BottomTab::Pdu,
+                        format!("PDU ({})", self.pdu.len()),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(id) = self.cli_dev {
+                            if let Some(d) = self.topo.device(id) {
+                                ui.label(
+                                    RichText::new(format!("{} · {}", d.name, d.model()))
+                                        .small()
+                                        .color(theme::muted()),
+                                );
+                            }
+                        }
+                    });
+                });
+                ui.separator();
+                match self.bottom_tab {
+                    BottomTab::Cli => terminal::cli_view(self, ui),
+                    BottomTab::Config => self.config_view(ui),
+                    BottomTab::Program => self.program_view(ui),
+                    BottomTab::Log => self.log_view(ui),
+                    BottomTab::Pdu => self.pdu_view(ui),
+                }
+            });
+    }
+
+    fn config_view(&mut self, ui: &mut Ui) {
+        let id = self.cli_dev.or(self.selected);
+        let Some(id) = id else {
+            ui.label("Выберите устройство, чтобы увидеть конфигурацию.");
+            return;
+        };
+        let (name, cfg) = match self.topo.device(id) {
+            Some(d) => (d.name.clone(), d.running_config()),
+            None => return,
+        };
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("running-config · {name}"))
+                    .small()
+                    .color(theme::muted()),
+            );
+            if ui.button("Сохранить в NVRAM").clicked() {
+                if let Some(d) = self.topo.device_mut(id) {
+                    d.saved_config = Some(d.running_config());
+                }
+                self.log_line("Конфигурация сохранена в NVRAM");
+            }
+            if ui.button("Копировать").clicked() {
+                ui.ctx().copy_text(cfg.clone());
+                self.log_line("Конфигурация скопирована в буфер обмена");
+            }
+        });
+        ui.separator();
+        egui::ScrollArea::both()
+            .id_salt("cfg_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(&cfg).monospace().size(12.0)).selectable(true),
+                );
+            });
+    }
+
+    fn program_view(&mut self, ui: &mut Ui) {
+        let id = self.selected.or(self.cli_dev);
+        let Some(id) = id else {
+            ui.label("Выберите конечное устройство, чтобы открыть его программу.");
+            return;
+        };
+        let Some(dev) = self.topo.device(id).cloned() else {
+            return;
+        };
+        if !dev.kind.is_programmable() {
+            ui.label(format!(
+                "{} не поддерживает программирование (доступно для ПК, телефонов и IoT).",
+                dev.model()
+            ));
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Программа · {} ({})", dev.name, dev.model()))
+                    .small()
+                    .color(theme::muted()),
+            );
+            if ui.button("Шаблон").clicked() {
+                if let Some(d) = self.topo.device_mut(id) {
+                    d.program = prog::template(d.kind).to_string();
+                }
+                self.dirty = true;
+            }
+            if ui.button("Запустить").clicked() {
+                let out = prog::run(&self.topo, id, &dev.program);
+                self.log_line(format!("Программа {} выполнена", dev.name));
+                self.prog_out.insert(id, out);
+            }
+            if ui.button("Очистить").clicked() {
+                if let Some(d) = self.topo.device_mut(id) {
+                    d.program.clear();
+                }
+                self.prog_out.remove(&id);
+                self.dirty = true;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new("print(\"…\") · ping(\"ip\") · call(\"номер\") · wait 500 · led on")
+                        .small()
+                        .color(theme::muted()),
+                );
+            });
+        });
+        ui.separator();
+        ui.columns(2, |cols| {
+            egui::ScrollArea::both()
+                .id_salt("prog_edit")
+                .max_height(210.0)
+                .show(&mut cols[0], |ui| {
+                    let mut code = dev.program.clone();
+                    let resp = ui.add(
+                        egui::TextEdit::multiline(&mut code)
+                            .code_editor()
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(10)
+                            .hint_text("# программа устройства"),
+                    );
+                    if resp.changed() {
+                        if let Some(d) = self.topo.device_mut(id) {
+                            d.program = code;
+                        }
+                        self.dirty = true;
+                    }
+                });
+            egui::ScrollArea::vertical()
+                .id_salt("prog_out")
+                .max_height(210.0)
+                .stick_to_bottom(true)
+                .show(&mut cols[1], |ui| {
+                    ui.label(
+                        RichText::new("ВЫВОД")
+                            .small()
+                            .strong()
+                            .color(theme::muted()),
+                    );
+                    match self.prog_out.get(&id) {
+                        Some(lines) => {
+                            for l in lines {
+                                let color = if l.starts_with('!') {
+                                    theme::err()
+                                } else if l.contains("ошибка") {
+                                    theme::warn()
+                                } else {
+                                    theme::ok()
+                                };
+                                ui.label(RichText::new(l).monospace().size(12.0).color(color));
+                            }
+                        }
+                        None => {
+                            ui.label(
+                                RichText::new("Нажмите «Запустить», чтобы увидеть результат.")
+                                    .small()
+                                    .color(theme::muted()),
+                            );
+                        }
+                    }
+                });
+        });
+    }
+
+    fn log_view(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            if ui.button("Очистить").clicked() {
+                self.log.clear();
+            }
+            ui.label(RichText::new("События приложения").small().color(theme::muted()));
+        });
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .id_salt("log_scroll")
+            .stick_to_bottom(true)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (i, line) in self.log.iter().enumerate() {
+                    ui.label(
+                        RichText::new(format!("{:>4}  {}", i + 1, line))
+                            .monospace()
+                            .size(12.0)
+                            .color(theme::text()),
+                    );
+                }
+            });
+    }
+
+    fn pdu_view(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            if ui.button("Очистить").clicked() {
+                self.pdu.clear();
+                self.pdu_records.clear();
+                self.pdu_selected = None;
+            }
+            if ui.button("Копировать").clicked() {
+                ui.ctx().copy_text(self.pdu.join("\\n"));
+            }
+            if ui.button("Экспорт TXT…").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Текст", &["txt"])
+                    .set_file_name("nts_pdu.txt")
+                    .save_file()
+                {
+                    match std::fs::write(&path, self.pdu.join("\\n")) {
+                        Ok(()) => self.log_line(format!("PDU экспортированы: {}", path.display())),
+                        Err(e) => self.log_line(format!("Ошибка экспорта PDU: {e}")),
+                    }
+                }
+            }
+            if ui.button("Экспорт pcap…").clicked() {
+                let mut packets = Vec::new();
+                for (i, r) in self.pdu_records.iter().enumerate() {
+                    if let (Some(src), Some(dst)) = (r.src, r.dst) {
+                        let id = (i + 1) as u8;
+                        packets.push(crate::pcap::Packet {
+                            src_mac: [0x02, 0, 0, 0, id, 1],
+                            dst_mac: [0x02, 0, 0, 0, id, 2],
+                            src_ip: src,
+                            dst_ip: dst,
+                            ttl: 64,
+                            icmp_id: 0x4e54,
+                            icmp_seq: id as u16,
+                        });
+                    }
+                }
+                if packets.is_empty() {
+                    self.log_line("Нет PDU с IP-адресами для pcap".to_string());
+                } else if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("pcap", &["pcap"])
+                    .set_file_name("nts_pdu.pcap")
+                    .save_file()
+                {
+                    match crate::pcap::write(&path, &packets) {
+                        Ok(()) => self.log_line(format!(
+                            "Экспортировано {} пакетов: {}",
+                            packets.len(),
+                            path.display()
+                        )),
+                        Err(e) => self.log_line(format!("Ошибка pcap: {e}")),
+                    }
+                }
+            }
+            ui.label(
+                RichText::new("PDU: ping, звонки и путь пакета")
+                    .small()
+                    .color(theme::muted()),
+            );
+        });
+        ui.separator();
+        if self.pdu_records.is_empty() {
+            ui.label(
+                RichText::new("Пока пусто. Запустите Ping из инспектора или меню.")
+                    .small()
+                    .color(theme::muted()),
+            );
+            return;
+        }
+
+        let selected = self.pdu_selected;
+        let mut choose = None;
+        ui.horizontal(|ui| {
+            ui.allocate_ui(Vec2::new((ui.available_width() * 0.46).max(260.0), 170.0), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("pdu_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (i, rec) in self.pdu_records.iter().enumerate() {
+                            let color = if rec.success { theme::ok() } else { theme::err() };
+                            if ui
+                                .selectable_label(
+                                    selected == Some(i),
+                                    RichText::new(&rec.text).monospace().size(12.0).color(color),
+                                )
+                                .clicked()
+                            {
+                                choose = Some(i);
+                            }
+                        }
+                    });
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                if let Some(r) = selected.and_then(|i| self.pdu_records.get(i)).cloned() {
+                    ui.label(
+                        RichText::new(if r.success { "Успешно" } else { "Ошибка" })
+                            .strong()
+                            .color(if r.success { theme::ok() } else { theme::err() }),
+                    );
+                    if let (Some(s), Some(d)) = (r.src, r.dst) {
+                        ui.label(
+                            RichText::new(format!("{} → {}", s, d))
+                                .monospace()
+                                .size(12.0),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "RTT: {} мс{}",
+                            r.rtt_ms,
+                            if r.encrypted { " · IPsec" } else { "" }
+                        ))
+                        .small()
+                        .color(theme::muted()),
+                    );
+                    ui.separator();
+                    ui.label(RichText::new("Путь").small().strong());
+                    for (i, h) in r.hops.iter().enumerate() {
+                        ui.label(
+                            RichText::new(format!("{:02}. {}", i + 1, h))
+                                .monospace()
+                                .size(11.5),
+                        );
+                    }
+                    if !r.success {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(&r.text).small().color(theme::err()),
+                        );
+                    }
+                } else {
+                    ui.label(RichText::new("Выберите запись PDU").small().color(theme::muted()));
+                }
+            });
+        });
+        if let Some(i) = choose {
+            self.pdu_selected = Some(i);
+        }
+    }
+
+    fn status_bar(&mut self, ctx: &egui::Context) {
+        let frame = Frame::new()
+            .fill(theme::panel2())
+            .inner_margin(Margin::symmetric(8, 2))
+            .stroke(Stroke::new(1.0_f32, theme::border()));
+        egui::TopBottomPanel::bottom("status")
+            .frame(frame)
+            .exact_height(24.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&self.status).small().color(theme::muted()));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {:.0}% · {}",
+                                if self.dirty { "изменено" } else { "сохранено" },
+                                self.zoom * 100.0,
+                                if self.simulation {
+                                    "симуляция"
+                                } else {
+                                    "реальное время"
+                                }
+                            ))
+                            .small()
+                            .color(theme::muted()),
+                        );
+                    });
+                });
+            });
+    }
+
+    // -----------------------------------------------------------------------
+    // Снимок окна (используется для тестов интерфейса)
+    // -----------------------------------------------------------------------
+
+    fn refresh_background(&mut self, ctx: &egui::Context) {
+        use crate::settings::BgMode;
+        let mode = self.settings.bg_mode;
+        let surface_alpha = if mode != BgMode::Theme && self.settings.panel_alpha > 0 {
+            Some((255u16 - self.settings.panel_alpha as u16 * 200 / 100).max(80) as u8)
+        } else {
+            None
+        };
+        theme::set_glass(surface_alpha);
+        if self.glass_now != surface_alpha {
+            self.glass_now = surface_alpha;
+            theme::refresh_glass(ctx);
+        }
+        let key = format!(
+            "{}|{}|{}",
+            mode.key(),
+            self.bg_path_applied,
+            self.settings.bg_blur
+        );
+        if key == self.bg_key {
+            return;
+        }
+        self.bg_key = key;
+        self.bg_tex = None;
+        if mode != BgMode::Image {
+            return;
+        }
+        let path = self.bg_path_applied.trim().to_string();
+        if path.is_empty() {
+            return;
+        }
+        let Ok(img) = image::open(&path) else {
+            self.log_line(format!("Фон: не удалось открыть {path}"));
+            return;
+        };
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let scale = (480.0 / w as f32).min(480.0 / h as f32).min(1.0);
+        let (tw, th) = (
+            ((w as f32 * scale) as u32).max(8),
+            ((h as f32 * scale) as u32).max(8),
+        );
+        let thumb = image::imageops::resize(&rgba, tw, th, image::imageops::FilterType::Triangle);
+        let sigma = self.settings.bg_blur as f32 / 4.0;
+        let thumb = if sigma > 0.1 {
+            image::imageops::blur(&thumb, sigma)
+        } else {
+            thumb
+        };
+        let pixels = thumb.into_raw();
+        let color_image = egui::ColorImage::from_rgba_unmultiplied(
+            [tw as usize, th as usize],
+            &pixels,
+        );
+        self.bg_tex = Some(ctx.load_texture(
+            "app-background",
+            color_image,
+            egui::TextureOptions::LINEAR,
+        ));
+    }
+
+    fn paint_background(&self, ctx: &egui::Context) {
+        use crate::settings::BgMode;
+        let mode = self.settings.bg_mode;
+        if mode == BgMode::Theme {
+            return;
+        }
+        let screen = ctx.screen_rect();
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        if let Some(tex) = &self.bg_tex {
+            let isize = tex.size_vec2();
+            let screen_a = screen.width() / screen.height().max(1.0);
+            let img_a = isize.x / isize.y.max(1.0);
+            let uv = if img_a > screen_a {
+                let vis = screen_a / img_a;
+                let dx = (1.0 - vis) / 2.0;
+                egui::Rect::from_min_max(egui::pos2(dx, 0.0), egui::pos2(1.0 - dx, 1.0))
+            } else {
+                let vis = img_a / screen_a;
+                let dy = (1.0 - vis) / 2.0;
+                egui::Rect::from_min_max(egui::pos2(0.0, dy), egui::pos2(1.0, 1.0 - dy))
+            };
+            painter.image(tex.id(), screen, uv, egui::Color32::WHITE);
+        } else {
+            painter.rect_filled(screen, 0.0, theme::bg());
+        }
+        if self.settings.bg_dim > 0 {
+            let a = (self.settings.bg_dim as u16 * 255 / 100) as u8;
+            painter.rect_filled(
+                screen,
+                0.0,
+                egui::Color32::from_rgba_unmultiplied(0, 0, 0, a.min(180)),
+            );
+        }
+    }
+
+    fn shot_step(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.shot_path.clone() else {
+            return;
+        };
+        let dt = ctx.input(|i| i.stable_dt).min(0.1);
+        self.shot_wait += dt;
+        if !self.shot_requested {
+            if self.shot_wait > 1.2 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                    egui::UserData::default(),
+                ));
+                self.shot_requested = true;
+            }
+            ctx.request_repaint();
+            return;
+        }
+        let mut got = None;
+        ctx.input(|i| {
+            for e in &i.events {
+                if let egui::Event::Screenshot { image, .. } = e {
+                    got = Some(image.clone());
+                }
+            }
+        });
+        if let Some(img) = got {
+            let _ = write_bmp(&path, &img);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            ctx.request_repaint();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Диалоги
+    // -----------------------------------------------------------------------
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        match self.dialog {
+            Dialog::Open => self.dialog_open(ctx),
+            Dialog::SaveAs => self.dialog_save(ctx),
+            Dialog::Ping => self.dialog_ping(ctx),
+            Dialog::Settings => self.dialog_settings(ctx),
+            Dialog::About => self.dialog_about(ctx),
+            Dialog::Help => self.dialog_help(ctx),
+            Dialog::None => {}
+        }
+    }
+
+    fn dialog_settings(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let mut reset = false;
+        let mut save = false;
+        let before = self.settings.clone();
+        egui::Window::new("Внешний вид")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(440.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Предпросмотр")
+                        .small()
+                        .color(theme::muted()),
+                );
+                let (prect, _) = ui.allocate_exact_size(
+                    egui::vec2(400.0, 96.0),
+                    egui::Sense::hover(),
+                );
+                let p = ui.painter();
+                let corner = egui::CornerRadius::same(8);
+                match self.settings.bg_mode {
+                    BgMode::Image => {
+                        if let Some(tex) = &self.bg_tex {
+                            let isize = tex.size_vec2();
+                            let a = prect.width() / prect.height();
+                            let ia = isize.x / isize.y.max(1.0);
+                            let uv = if ia > a {
+                                let vis = a / ia;
+                                let dx = (1.0 - vis) / 2.0;
+                                egui::Rect::from_min_max(
+                                    egui::pos2(dx, 0.0),
+                                    egui::pos2(1.0 - dx, 1.0),
+                                )
+                            } else {
+                                let vis = ia / a;
+                                let dy = (1.0 - vis) / 2.0;
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, dy),
+                                    egui::pos2(1.0, 1.0 - dy),
+                                )
+                            };
+                            p.image(tex.id(), prect, uv, egui::Color32::WHITE);
+                        } else {
+                            p.rect_filled(prect, corner, theme::bg());
+                            p.text(
+                                prect.center(),
+                                Align2::CENTER_CENTER,
+                                "изображение не выбрано",
+                                FontId::proportional(12.0),
+                                theme::muted(),
+                            );
+                        }
+                    }
+                    BgMode::Theme => {
+                        p.rect_filled(prect, corner, theme::canvas());
+                    }
+                }
+                let panel = egui::Rect::from_min_size(
+                    prect.left_top() + egui::vec2(16.0, 16.0),
+                    egui::vec2(196.0, 64.0),
+                );
+                p.rect_filled(panel, corner, theme::surface());
+                p.rect_stroke(
+                    panel,
+                    corner,
+                    egui::Stroke::new(1.0, theme::border()),
+                    egui::StrokeKind::Inside,
+                );
+                p.text(
+                    panel.left_top() + egui::vec2(12.0, 10.0),
+                    Align2::LEFT_TOP,
+                    "Панель",
+                    FontId::proportional(13.0),
+                    theme::text(),
+                );
+                p.text(
+                    panel.left_top() + egui::vec2(12.0, 32.0),
+                    Align2::LEFT_TOP,
+                    "Настройки применяются сразу",
+                    FontId::proportional(11.0),
+                    theme::muted(),
+                );
+                p.rect_filled(
+                    egui::Rect::from_min_size(
+                        panel.left_top() + egui::vec2(12.0, 46.0),
+                        egui::vec2(64.0, 12.0),
+                    ),
+                    egui::CornerRadius::same(4),
+                    theme::accent(),
+                );
+                ui.add_space(6.0);
+                egui::Grid::new("appearance")
+                    .num_columns(2)
+                    .spacing([10.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Тема");
+                        egui::ComboBox::from_id_salt("theme")
+                            .selected_text(match self.settings.theme {
+                                1 => "Светлая",
+                                2 => "Контрастная",
+                                _ => "Тёмная",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.settings.theme, 0, "Тёмная");
+                                ui.selectable_value(&mut self.settings.theme, 1, "Светлая");
+                                ui.selectable_value(&mut self.settings.theme, 2, "Контрастная");
+                            });
+                        ui.end_row();
+
+                        ui.label("Акцент");
+                        ui.horizontal(|ui| {
+                            for (i, name) in [
+                                "оранжевый",
+                                "синий",
+                                "зелёный",
+                                "фиолетовый",
+                                "красный",
+                            ]
+                            .iter()
+                            .enumerate()
+                            {
+                                ui.selectable_value(
+                                    &mut self.settings.accent,
+                                    i as u8,
+                                    *name,
+                                );
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Масштаб интерфейса");
+                        ui.add(
+                            egui::Slider::new(&mut self.settings.ui_scale, 0.8..=1.5)
+                                .step_by(0.05)
+                                .suffix("×"),
+                        );
+                        ui.end_row();
+
+                        ui.label("Размер иконок");
+                        ui.add(
+                            egui::Slider::new(&mut self.settings.icon_scale, 0.7..=1.4)
+                                .step_by(0.05)
+                                .suffix("×"),
+                        );
+                        ui.end_row();
+
+                        ui.label("Сетка");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.settings.grid, "показывать");
+                            ui.add(
+                                egui::Slider::new(&mut self.settings.grid_step, 20.0..=80.0)
+                                    .step_by(5.0)
+                                    .suffix(" px"),
+                            );
+                        });
+                        ui.end_row();
+
+                        ui.label("Подписи");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.settings.labels, "имена");
+                            ui.checkbox(&mut self.settings.show_model, "модель");
+                            ui.checkbox(&mut self.settings.show_ip, "IP");
+                        });
+                        ui.end_row();
+
+                        ui.label("Связи");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.settings.curved_links, "изогнутые");
+                            ui.checkbox(&mut self.settings.ports, "точки портов");
+                        });
+                        ui.end_row();
+
+                        ui.label("Интерфейсы подключения");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(
+                                &mut self.settings.port_labels,
+                                "показывать подписи портов",
+                            );
+                        });
+                        ui.end_row();
+
+                        ui.label("Окна настроек");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.settings.show_inspector, "инспектор");
+                            ui.checkbox(&mut self.settings.show_bottom, "нижняя панель");
+                        });
+                        ui.end_row();
+
+                        ui.label("Фон");
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(
+                                &mut self.settings.bg_mode,
+                                BgMode::Theme,
+                                "Тема",
+                            );
+                            ui.selectable_value(
+                                &mut self.settings.bg_mode,
+                                BgMode::Image,
+                                "Изображение",
+                            );
+                        });
+                        ui.end_row();
+
+                        ui.label("Файл фона");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings.bg_image)
+                                    .desired_width(190.0)
+                                    .hint_text("C:\\Pictures\\background.png"),
+                            );
+                            if ui.button("Обзор…").clicked() {
+                                if let Some(p) = pick_image_file() {
+                                    self.settings.bg_image = p.clone();
+                                    self.bg_path_applied = p;
+                                    self.settings.bg_mode = BgMode::Image;
+                                    if self.settings.panel_alpha == 0 {
+                                        self.settings.panel_alpha = 35;
+                                    }
+                                    self.bg_key.clear();
+                                    self.settings.save();
+                                }
+                            }
+                            if ui.button("Проводник").clicked() {
+                                reveal_file(&self.settings.bg_image);
+                            }
+                            if ui.button("Применить").clicked() {
+                                self.bg_path_applied = self.settings.bg_image.clone();
+                                self.settings.bg_mode = BgMode::Image;
+                                if self.settings.panel_alpha == 0 {
+                                    self.settings.panel_alpha = 35;
+                                }
+                                self.bg_key.clear();
+                                self.settings.save();
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Размытие фона");
+                        ui.add(
+                            egui::Slider::new(&mut self.settings.bg_blur, 0..=30)
+                                .suffix(" px"),
+                        );
+                        ui.end_row();
+
+                        ui.label("Затемнение фона");
+                        ui.add(
+                            egui::Slider::new(&mut self.settings.bg_dim, 0..=70)
+                                .suffix(" %"),
+                        );
+                        ui.end_row();
+
+                        ui.label("Прозрачность панелей");
+                        ui.add(
+                            egui::Slider::new(&mut self.settings.panel_alpha, 0..=70)
+                                .suffix(" %"),
+                        );
+                        ui.end_row();
+
+                        ui.label("Плотность интерфейса");
+                        ui.add(
+                            egui::Slider::new(&mut self.settings.density, 0.8..=1.2)
+                                .step_by(0.05)
+                                .suffix("×"),
+                        );
+                        ui.end_row();
+
+                        ui.label("Скорость анимации");
+                        ui.add(
+                            egui::Slider::new(&mut self.settings.anim_speed, 0.3..=4.0)
+                                .step_by(0.1)
+                                .suffix("×"),
+                        );
+                        ui.end_row();
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Сбросить").clicked() {
+                        reset = true;
+                    }
+                    if ui.button("Сохранить").clicked() {
+                        save = true;
+                    }
+                    ui.label(
+                        RichText::new("Настройки применяются сразу и сохраняются в профиль.")
+                            .small()
+                            .color(theme::muted()),
+                    );
+                });
+            });
+        if reset {
+            self.settings = Settings::default();
+            self.theme_dirty = true;
+            self.bg_key.clear();
+        } else {
+            let changed = self.settings != before;
+            if changed {
+                self.theme_dirty = true;
+                if self.settings.bg_mode != before.bg_mode {
+                    if self.settings.bg_mode == BgMode::Image && self.settings.bg_dim < 30 {
+                        self.settings.bg_dim = 40;
+                    }
+                    self.bg_key.clear();
+                }
+                if self.settings.bg_image != before.bg_image {
+                    self.bg_key.clear();
+                }
+            }
+            if save || (!open && changed) {
+                if self.settings.bg_mode == BgMode::Image
+                    && !self.settings.bg_image.trim().is_empty()
+                {
+                    self.bg_path_applied = self.settings.bg_image.clone();
+                }
+                self.settings.save();
+            }
+        }
+        if !open {
+            self.dialog = Dialog::None;
+        }
+    }
+
+    fn close_prompt(&mut self, ctx: &egui::Context) {
+        if !self.close_confirm {
+            return;
+        }
+        let mut action = 0u8; // 1 — сохранить, 2 — не сохранять, 3 — отмена
+        egui::Window::new("Сохранить файл?")
+            .id(egui::Id::new("close_prompt"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(380.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label("В проекте есть несохранённые изменения.");
+                ui.label(
+                    RichText::new(if let Some(f) = &self.file {
+                        format!("Файл: {}", f.display())
+                    } else {
+                        "Файл ещё не сохранён".to_string()
+                    })
+                    .small()
+                    .color(theme::muted()),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Сохранить").clicked() {
+                        action = 1;
+                    }
+                    if ui.button("Не сохранять").clicked() {
+                        action = 2;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        action = 3;
+                    }
+                });
+            });
+        match action {
+            1 => {
+                if let Some(p) = self.file.clone() {
+                    self.save_path(p);
+                    self.close_confirm = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    self.close_pending = true;
+                    self.close_confirm = false;
+                    self.dialog = Dialog::SaveAs;
+                    self.dialog_text = default_path(&self.topo.title).display().to_string();
+                }
+            }
+            2 => {
+                self.dirty = false;
+                self.close_confirm = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            3 => {
+                self.close_confirm = false;
+            }
+            _ => {}
+        }
+    }
+
+    fn dialog_open(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let mut chosen: Option<PathBuf> = None;
+        let mut close = false;
+        egui::Window::new("Открыть проект")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                ui.label("Путь к файлу или папке:");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.dialog_text)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if ui.button("Обзор…").clicked() {
+                        let mut dlg = rfd::FileDialog::new()
+                            .add_filter("Проект NTS", &["ept"]);
+                        if self.last_dir.is_dir() {
+                            dlg = dlg.set_directory(&self.last_dir);
+                        }
+                        if let Some(f) = dlg.pick_file() {
+                            chosen = Some(f);
+                        }
+                    }
+                    if ui.button("Обновить").clicked() {
+                        self.last_dir = PathBuf::from(self.dialog_text.clone());
+                    }
+                });
+                let dir = PathBuf::from(&self.dialog_text);
+                let dir = if dir.is_file() {
+                    dir.parent().map(|p| p.to_path_buf()).unwrap_or(dir)
+                } else {
+                    dir
+                };
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(300.0)
+                    .show(ui, |ui| {
+                        for f in list_ept(&dir) {
+                            let name = f
+                                .file_name()
+                                .map(|x| x.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            if ui.selectable_label(false, name).clicked() {
+                                chosen = Some(f.clone());
+                            }
+                        }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Открыть").clicked() {
+                        chosen = Some(PathBuf::from(self.dialog_text.clone()));
+                    }
+                    if ui.button("Отмена").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if let Some(p) = chosen {
+            if p.is_dir() {
+                self.last_dir = p;
+            } else {
+                self.open_path(p.clone());
+                self.last_dir = p
+                    .parent()
+                    .map(|x| x.to_path_buf())
+                    .unwrap_or_else(|| self.last_dir.clone());
+                self.dialog = Dialog::None;
+            }
+        }
+        if !open || close {
+            self.dialog = Dialog::None;
+        }
+    }
+
+    fn dialog_save(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let mut do_save = false;
+        let mut close = false;
+        egui::Window::new("Сохранить проект как")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                ui.label("Путь к файлу .ept:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.dialog_text)
+                        .desired_width(f32::INFINITY),
+                );
+                if ui.button("Обзор…").clicked() {
+                    let mut dlg = rfd::FileDialog::new()
+                        .add_filter("Проект NTS", &["ept"]);
+                    if let Some(name) = PathBuf::from(&self.dialog_text).file_name() {
+                        dlg = dlg.set_file_name(name.to_string_lossy());
+                    }
+                    if let Some(f) = dlg.save_file() {
+                        self.dialog_text = f.display().to_string();
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Сохранить").clicked() {
+                        do_save = true;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if do_save {
+            let mut p = PathBuf::from(self.dialog_text.clone());
+            if p.extension().is_none() {
+                p.set_extension("ept");
+            }
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            self.save_path(p.clone());
+            self.last_dir = p
+                .parent()
+                .map(|x| x.to_path_buf())
+                .unwrap_or_else(|| self.last_dir.clone());
+            self.dialog = Dialog::None;
+            if self.close_pending {
+                self.close_pending = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        if !open || close {
+            self.close_pending = false;
+            self.dialog = Dialog::None;
+        }
+    }
+
+    fn dialog_ping(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let mut run = false;
+        let names: Vec<(DevId, String)> = self
+            .topo
+            .devices
+            .values()
+            .map(|d| (d.id, format!("{} ({})", d.name, d.model())))
+            .collect();
+        egui::Window::new("Проверка доступности (ping)")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(380.0)
+            .show(ctx, |ui| {
+                egui::Grid::new("ping_dlg")
+                    .num_columns(2)
+                    .spacing([8.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Источник:");
+                        let cur = self
+                            .ping_src
+                            .and_then(|id| self.topo.device(id))
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| "—".to_string());
+                        egui::ComboBox::from_id_salt("ping_src")
+                            .selected_text(cur)
+                            .show_ui(ui, |ui| {
+                                for (id, name) in &names {
+                                    ui.selectable_value(&mut self.ping_src, Some(*id), name);
+                                }
+                            });
+                        ui.end_row();
+                        ui.label("Адрес назначения:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.ping_dst)
+                                .hint_text("192.168.20.10"),
+                        );
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Проверяется L2-достижимость с учётом VLAN, таблицы маршрутизации (connected/static/OSPF), ACL, GRE-туннелей и IPsec.",
+                    )
+                    .small()
+                    .color(theme::muted()),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Запустить").clicked() {
+                        run = true;
+                    }
+                    if ui.button("Закрыть").clicked() {
+                        self.dialog = Dialog::None;
+                    }
+                });
+            });
+        if run {
+            if let (Some(src), Some(ip)) = (self.ping_src, parse_ip(&self.ping_dst)) {
+                self.run_ping(src, ip);
+                self.dialog = Dialog::None;
+            } else {
+                self.log_line("Укажите источник и корректный IP");
+            }
+        }
+        if !open {
+            self.dialog = Dialog::None;
+        }
+    }
+
+    fn dialog_about(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new("О программе")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.heading(RichText::new(APP_NAME).color(theme::accent()));
+                ui.label(format!("Версия {APP_VERSION} · Rust + egui"));
+                ui.add_space(6.0);
+                ui.label(
+                    "Учебный эмулятор сетей: маршрутизаторы Router 5p…16p, коммутаторы Switch 8p…24p, точки доступа AP Wi-Fi, ПК, серверы и IoT.",
+                );
+                ui.add_space(6.0);
+                ui.label(RichText::new("Возможности:").strong());
+                for s in [
+                    "• топология drag&drop, кабели, порты;",
+                    "• CLI с IOS-подобным синтаксисом: режимы, сокращения, TAB, история;",
+                    "• VLAN, trunk/access, SVI;",
+                    "• статическая маршрутизация, OSPF и RIPv2;",
+                    "• ACL standard/extended с фильтрацией ping;",
+                    "• GRE/IPIP-туннели, IPsec (IKE/SA);",
+                    "• SNMP-агент, LLDP-соседи, STP, MAC-таблица;",
+                    "• IP-телефония: SIP/SCCP, номера, АТС, звонки, RTP;",
+                    "• IoT-устройства, шлюз и серверные сервисы;",
+                    "• подписи интерфейсов подключения прямо на устройствах;",
+                    "• фон, размытие и прозрачность панелей;",
+                    "• симуляция ping/traceroute и анимация пакетов;",
+                    "• сохранение проекта в .ept.",
+                ] {
+                    ui.label(RichText::new(s).small());
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "NTS (NetTopologySimulator) — собственный проект с открытым кодом: код, интерфейс и логика написаны с нуля. Распространяется по лицензии GPL-3.0-or-later.",
+                    )
+                    .small()
+                    .color(theme::muted()),
+                );
+            });
+        if !open {
+            self.dialog = Dialog::None;
+        }
+    }
+
+    fn dialog_help(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new("Справка")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Горячие клавиши").strong());
+                for s in [
+                    "Ctrl+N — новая топология, Ctrl+O — открыть, Ctrl+S — сохранить",
+                    "F5 — демо-топология, F6 — вписать всё в окно",
+                    "Del — удалить выделенное, Esc — отменить соединение",
+                    "Двойной клик по устройству — открыть CLI",
+                ] {
+                    ui.label(RichText::new(s).small());
+                }
+                ui.add_space(6.0);
+                ui.label(RichText::new("CLI").strong());
+                for s in [
+                    "TAB — автодополнение команды/интерфейса, ↑/↓ — история",
+                    "TAB также дополняет VLAN, ACL, in/out, sip/sccp, кодеки, IP",
+                    "help — шаблоны команд для текущего типа устройства",
+                    "Двойной клик — окно устройства: Physical / Config / Desktop / Services / CLI / Attributes",
+                    "ПК: Desktop → Command Prompt, Web Browser, IP Configuration, Email, TFTP",
+                    "Сервер: Services → DHCP, DNS, HTTP, TFTP, Email, FTP, NTP, AAA, IoT",
+                    "IoT: палитра IoT → Home Gateway; регистрация требует DNS-записи",
+                    "IoT-управление: браузер → http://<сервер>/iot (Remote Control API)",
+                    "Config → быстрые настройки: IP портов, маршруты, VLAN, режимы портов",
+                    "CLI в окне устройства открывается отдельным окном (кнопка «В док»)",
+                    "Внешний вид → скрыть/показать инспектор и нижнюю панель",
+                    "? или help — подсказка по командам текущего режима",
+                    "enable → configure terminal → interface gi1/0/1",
+                    "ip address 192.168.10.1 255.255.255.0",
+                    "ip route 0.0.0.0 0.0.0.0 10.0.0.2",
+                    "ip access-list extended BLOCK; deny icmp any any",
+                    "ip ospf 1 area 0 / router ospf 1 / network ... area 0",
+                    "snmp-server community public ro",
+                    "crypto map CM 10 ipsec-isakmp → set peer / set psk",
+                    "sip-server 192.168.20.5; number 101; protocol sip; codec g711",
+                    "extension 101 192.168.20.11; call 102; show pbx",
+                    "write / wr / copy run start — сохранить конфигурацию",
+                    "show interfaces trunk — состояние магистральных портов",
+                    "router rip → version 2 → network <сеть> — включить RIPv2",
+                    "show running-config, show ip route, show vlan, show crypto map",
+                ] {
+                    ui.label(RichText::new(s).monospace().size(12.0));
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Сокращения работают как в IOS: «sh ip int br», «conf t», «int gi1/0/1».",
+                    )
+                    .small()
+                    .color(theme::muted()),
+                );
+            });
+        if !open {
+            self.dialog = Dialog::None;
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.shot_step(ctx);
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.dirty
+            && !self.close_confirm
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_confirm = true;
+        }
+        self.tick(ctx);
+        self.shortcuts(ctx);
+        self.refresh_background(ctx);
+        self.paint_background(ctx);
+        self.top_panel(ctx);
+        self.status_bar(ctx);
+        if self.settings.show_bottom {
+            self.bottom_panel(ctx);
+        }
+        self.palette(ctx);
+        if self.settings.show_inspector {
+            self.inspector(ctx);
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(
+                if self.settings.bg_mode == crate::settings::BgMode::Theme {
+                    theme::canvas()
+                } else {
+                    egui::Color32::TRANSPARENT
+                },
+            ))
+            .show(ctx, |ui| {
+                self.canvas_rect = ui.max_rect();
+                canvas::show(self, ui);
+            });
+        self.dialogs(ctx);
+        device::show(self, ctx);
+        terminal::cli_window(self, ctx);
+        self.track_history();
+        self.close_prompt(ctx);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Файлы
+// ---------------------------------------------------------------------------
+
+pub fn save_dir() -> PathBuf {
+    let base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|x| x.to_path_buf()))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let dir = base.join("Сохранения");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn pick_image_file() -> Option<String> {
+    let tmp = std::env::temp_dir().join("nts_bg_pick.txt");
+    let _ = std::fs::remove_file(&tmp);
+    let script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         $d=New-Object System.Windows.Forms.OpenFileDialog; \
+         $d.Filter='Изображения (*.png;*.jpg;*.jpeg;*.bmp)|*.png;*.jpg;*.jpeg;*.bmp|Все файлы (*.*)|*.*'; \
+         $d.CheckFileExists=$true; \
+         if($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){{ \
+            [IO.File]::WriteAllText('{}',$d.FileName) }}",
+        tmp.display()
+    );
+    let _ = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-STA", "-Command", &script])
+        .status();
+    std::fs::read_to_string(&tmp)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && Path::new(s).exists())
+}
+
+fn reveal_file(path: &str) {
+    if path.trim().is_empty() {
+        return;
+    }
+    let _ = std::process::Command::new("explorer.exe")
+        .arg(format!("/select,{}", path))
+        .spawn();
+}
+
+pub fn desktop_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        let d = PathBuf::from(home).join("Desktop");
+        if d.exists() {
+            return d;
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn default_path(title: &str) -> PathBuf {
+    let safe: String = title
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    save_dir().join(format!("{}.ept", safe.trim()))
+}
+fn list_ept(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_file()
+                && p.extension()
+                    .map(|x| x.eq_ignore_ascii_case("ept"))
+                    .unwrap_or(false)
+            {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Демонстрационная топология
+// ---------------------------------------------------------------------------
+
+pub fn demo_topology() -> Topology {
+    let mut t = Topology::empty();
+    t.title = "Демо: VLAN + OSPF + ACL + GRE + IPsec + IoT".to_string();
+
+    let r1 = t.add_device(DevKind::Esr100, (230.0, 170.0));
+    let r2 = t.add_device(DevKind::Esr100, (690.0, 170.0));
+    let sw1 = t.add_device(DevKind::Mes2408, (230.0, 350.0));
+    let sw2 = t.add_device(DevKind::Mes2408, (690.0, 350.0));
+    let pc1 = t.add_device(DevKind::Pc, (110.0, 510.0));
+    let pc2 = t.add_device(DevKind::Pc, (810.0, 510.0));
+
+    let _ = t.connect(
+        Endpoint { dev: r1, port: 0 },
+        Endpoint { dev: sw1, port: 0 },
+        CableType::Straight,
+    );
+    let _ = t.connect(
+        Endpoint { dev: sw1, port: 1 },
+        Endpoint { dev: pc1, port: 0 },
+        CableType::Straight,
+    );
+    let _ = t.connect(
+        Endpoint { dev: r1, port: 1 },
+        Endpoint { dev: r2, port: 0 },
+        CableType::Crossover,
+    );
+    let _ = t.connect(
+        Endpoint { dev: sw1, port: 2 },
+        Endpoint { dev: sw2, port: 2 },
+        CableType::Crossover,
+    );
+    let _ = t.connect(
+        Endpoint { dev: r2, port: 1 },
+        Endpoint { dev: sw2, port: 0 },
+        CableType::Straight,
+    );
+    let _ = t.connect(
+        Endpoint { dev: sw2, port: 1 },
+        Endpoint { dev: pc2, port: 0 },
+        CableType::Straight,
+    );
+
+    {
+        let d = t.device_mut(r1).unwrap();
+        d.name = "Router 1".to_string();
+        d.ports[0].desc = "LAN VLAN10".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 10, 1), 24));
+        d.ports[0].ospf_area = Some(0);
+        d.ports[1].desc = "WAN to R2".to_string();
+        d.ports[1].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 1), 30));
+        d.ports[1].ospf_area = Some(0);
+        d.ports[1].crypto_map = Some("CM".to_string());
+        d.ospf.enabled = true;
+        d.ospf.process = 1;
+        d.ospf.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
+        d.ospf
+            .networks
+            .push((Ipv4Net::new(Ipv4Addr::new(192, 168, 10, 0), 24), 0));
+        d.ospf
+            .networks
+            .push((Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 0), 30), 0));
+        d.snmp.enabled = true;
+        d.snmp.community = "public".to_string();
+        d.snmp.access = "ro".to_string();
+        d.snmp.location = "Office".to_string();
+        d.snmp.contact = "admin@nts.local".to_string();
+        d.tunnels.push(Tunnel {
+            id: 1,
+            mode: TunnelMode::Gre,
+            source: Some(Ipv4Addr::new(10, 0, 0, 1)),
+            dest: Some(Ipv4Addr::new(10, 0, 0, 2)),
+            ip: Some(Ipv4Net::new(Ipv4Addr::new(172, 16, 0, 1), 30)),
+            enabled: true,
+            keepalive: false,
+        });
+        d.ipsec.isakmp_policy = Some("10".to_string());
+        d.ipsec.transform_sets.push("TS-AES256".to_string());
+        d.ipsec.maps.push(CryptoMap {
+            name: "CM".to_string(),
+            seq: 10,
+            peer: Ipv4Addr::new(10, 0, 0, 2),
+            transform: "TS-AES256".to_string(),
+            acl: Some("IPSEC_TRAFFIC".to_string()),
+            psk: "nts-psk".to_string(),
+            enabled: true,
+        });
+        let mut acl = Acl::new("BLOCK_TELNET", AclKind::Extended);
+        acl.rules.push(AclRule {
+            action: AclAction::Deny,
+            proto: "tcp".to_string(),
+            src: None,
+            dst: None,
+            dst_port: Some(23),
+        });
+        acl.rules.push(AclRule {
+            action: AclAction::Permit,
+            proto: "ip".to_string(),
+            src: None,
+            dst: None,
+            dst_port: None,
+        });
+        d.acls.push(acl);
+        d.ports[1].acl_in = Some("BLOCK_TELNET".to_string());
+        let mut iacl = Acl::new("IPSEC_TRAFFIC", AclKind::Extended);
+        iacl.rules.push(AclRule {
+            action: AclAction::Permit,
+            proto: "ip".to_string(),
+            src: Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 10, 0), 24)),
+            dst: Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 20, 0), 24)),
+            dst_port: None,
+        });
+        d.acls.push(iacl);
+    }
+
+    {
+        let d = t.device_mut(r2).unwrap();
+        d.name = "Router 2".to_string();
+        d.ports[0].desc = "WAN to R1".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 2), 30));
+        d.ports[0].ospf_area = Some(0);
+        d.ports[0].crypto_map = Some("CM".to_string());
+        d.ports[1].desc = "LAN VLAN20".to_string();
+        d.ports[1].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 20, 1), 24));
+        d.ports[1].ospf_area = Some(0);
+        d.ospf.enabled = true;
+        d.ospf.process = 1;
+        d.ospf.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
+        d.ospf
+            .networks
+            .push((Ipv4Net::new(Ipv4Addr::new(192, 168, 20, 0), 24), 0));
+        d.ospf
+            .networks
+            .push((Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 0), 30), 0));
+        d.tunnels.push(Tunnel {
+            id: 1,
+            mode: TunnelMode::Gre,
+            source: Some(Ipv4Addr::new(10, 0, 0, 2)),
+            dest: Some(Ipv4Addr::new(10, 0, 0, 1)),
+            ip: Some(Ipv4Net::new(Ipv4Addr::new(172, 16, 0, 2), 30)),
+            enabled: true,
+            keepalive: false,
+        });
+        d.ipsec.isakmp_policy = Some("10".to_string());
+        d.ipsec.transform_sets.push("TS-AES256".to_string());
+        d.ipsec.maps.push(CryptoMap {
+            name: "CM".to_string(),
+            seq: 10,
+            peer: Ipv4Addr::new(10, 0, 0, 1),
+            transform: "TS-AES256".to_string(),
+            acl: Some("IPSEC_TRAFFIC".to_string()),
+            psk: "nts-psk".to_string(),
+            enabled: true,
+        });
+        let mut iacl = Acl::new("IPSEC_TRAFFIC", AclKind::Extended);
+        iacl.rules.push(AclRule {
+            action: AclAction::Permit,
+            proto: "ip".to_string(),
+            src: Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 20, 0), 24)),
+            dst: Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 10, 0), 24)),
+            dst_port: None,
+        });
+        d.acls.push(iacl);
+    }
+
+    for (id, vid, name) in [(sw1, 10u16, "OFFICE"), (sw1, 20, "SERVERS")] {
+        if let Some(d) = t.device_mut(id) {
+            d.ensure_vlan(vid).name = name.to_string();
+        }
+    }
+    for (id, vid, name) in [(sw2, 10u16, "OFFICE"), (sw2, 20, "SERVERS")] {
+        if let Some(d) = t.device_mut(id) {
+            d.ensure_vlan(vid).name = name.to_string();
+        }
+    }
+    if let Some(d) = t.device_mut(sw1) {
+        d.ports[0].mode = PortMode::Access(10);
+        d.ports[1].mode = PortMode::Access(10);
+        d.ports[2].mode = PortMode::Trunk {
+            native: 1,
+            allowed: vec![10, 20],
+        };
+        d.ports[2].desc = "Trunk to SW2".to_string();
+    }
+    if let Some(d) = t.device_mut(sw2) {
+        d.ports[0].mode = PortMode::Access(20);
+        d.ports[1].mode = PortMode::Access(20);
+        d.ports[2].mode = PortMode::Trunk {
+            native: 1,
+            allowed: vec![10, 20],
+        };
+        d.ports[2].desc = "Trunk to SW1".to_string();
+    }
+
+    if let Some(d) = t.device_mut(pc1) {
+        d.name = "PC 1".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 10, 10), 24));
+        d.gateway = Some(Ipv4Addr::new(192, 168, 10, 1));
+        d.dns = Some(Ipv4Addr::new(192, 168, 10, 20));
+    }
+    if let Some(d) = t.device_mut(pc2) {
+        d.name = "PC 2".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 20, 10), 24));
+        d.gateway = Some(Ipv4Addr::new(192, 168, 20, 1));
+        d.dns = Some(Ipv4Addr::new(192, 168, 10, 20));
+    }
+
+    // ---- телефония и IoT ----
+    let pbx = t.add_device(DevKind::Pbx, (560.0, 640.0));
+    let ph1 = t.add_device(DevKind::IpPhone, (430.0, 760.0));
+    let ph2 = t.add_device(DevKind::IpPhone, (610.0, 760.0));
+    let cam = t.add_device(DevKind::IotCamera, (250.0, 640.0));
+    let _ = t.connect(
+        Endpoint { dev: sw2, port: 3 },
+        Endpoint { dev: pbx, port: 0 },
+        CableType::Straight,
+    );
+    let _ = t.connect(
+        Endpoint { dev: sw2, port: 4 },
+        Endpoint { dev: ph1, port: 0 },
+        CableType::Straight,
+    );
+    let _ = t.connect(
+        Endpoint { dev: sw2, port: 5 },
+        Endpoint { dev: ph2, port: 0 },
+        CableType::Straight,
+    );
+    let _ = t.connect(
+        Endpoint { dev: sw1, port: 3 },
+        Endpoint { dev: cam, port: 0 },
+        CableType::Straight,
+    );
+    if let Some(d) = t.device_mut(sw2) {
+        d.ports[3].mode = PortMode::Access(20);
+        d.ports[4].mode = PortMode::Access(20);
+        d.ports[5].mode = PortMode::Access(20);
+    }
+    if let Some(d) = t.device_mut(sw1) {
+        d.ports[3].mode = PortMode::Access(10);
+    }
+    if let Some(d) = t.device_mut(pbx) {
+        d.name = "PBX 1".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 20, 5), 24));
+        d.gateway = Some(Ipv4Addr::new(192, 168, 20, 1));
+        d.pbx.domain = "branch.nts.local".to_string();
+    }
+    for (id, name, number, ip) in [
+        (ph1, "IP Phone 1", "101", Ipv4Addr::new(192, 168, 20, 11)),
+        (ph2, "IP Phone 2", "102", Ipv4Addr::new(192, 168, 20, 12)),
+    ] {
+        if let Some(d) = t.device_mut(id) {
+            d.name = name.to_string();
+            d.ports[0].ip = Some(Ipv4Net::new(ip, 24));
+            d.gateway = Some(Ipv4Addr::new(192, 168, 20, 1));
+            d.voip.protocol = "sip".to_string();
+            d.voip.number = number.to_string();
+            d.voip.registrar = Some(Ipv4Addr::new(192, 168, 20, 5));
+            d.voip.codec = "g711".to_string();
+            d.voip.registered = true;
+            d.program = format!(
+                "# Скрипт телефона {number}\nprint(\"телефон {number} готов\")\ncall(\"102\")\n"
+            );
+        }
+    }
+    if let Some(d) = t.device_mut(cam) {
+        d.name = "Camera 1".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 10, 60), 24));
+        d.gateway = Some(Ipv4Addr::new(192, 168, 10, 1));
+        d.dns = Some(Ipv4Addr::new(192, 168, 10, 20));
+        d.program = "# IP-камера\nprint(\"камера онлайн\")\nping(\"192.168.10.1\")\nled(on)\n"
+            .to_string();
+    }
+
+    // ---- сервер сервисов и IoT-шлюз ----
+    let srv = t.add_device(DevKind::Server, (110.0, 640.0));
+    let gw = t.add_device(DevKind::HomeGateway, (390.0, 900.0));
+    let sensor = t.add_device(DevKind::IotSensor, (540.0, 900.0));
+    let light = t.add_device(DevKind::IotLight, (690.0, 900.0));
+    let thermo = t.add_device(DevKind::IotThermostat, (840.0, 900.0));
+    let _ = t.connect(
+        Endpoint { dev: sw1, port: 4 },
+        Endpoint { dev: srv, port: 0 },
+        CableType::Straight,
+    );
+    let _ = t.connect(
+        Endpoint { dev: sw1, port: 5 },
+        Endpoint { dev: gw, port: 0 },
+        CableType::Straight,
+    );
+    for (port, dev) in [(1usize, sensor), (2, light), (3, thermo)] {
+        let _ = t.connect(
+            Endpoint { dev: gw, port },
+            Endpoint { dev, port: 0 },
+            CableType::Straight,
+        );
+    }
+    if let Some(d) = t.device_mut(sw1) {
+        d.ports[4].mode = PortMode::Access(10);
+        d.ports[5].mode = PortMode::Access(10);
+    }
+    if let Some(d) = t.device_mut(gw) {
+        d.name = "Gateway 1".to_string();
+        for p in &mut d.ports {
+            p.mode = PortMode::Access(10);
+        }
+        d.ensure_vlan(10).ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 10, 30), 24));
+        d.gateway = Some(Ipv4Addr::new(192, 168, 10, 1));
+        d.dns = Some(Ipv4Addr::new(192, 168, 10, 20));
+        d.server.iot.enabled = true;
+        d.server.http.enabled = true;
+        d.server.dhcp.enabled = true;
+        d.server.dhcp.network = Ipv4Net::new(Ipv4Addr::new(192, 168, 10, 0), 24);
+        d.server.dhcp.start = Ipv4Addr::new(192, 168, 10, 150);
+        d.server.dhcp.size = 20;
+        d.server.dhcp.gateway = Some(Ipv4Addr::new(192, 168, 10, 1));
+        d.server.dhcp.dns = Some(Ipv4Addr::new(192, 168, 10, 20));
+    }
+    if let Some(d) = t.device_mut(srv) {
+        d.name = "Server 1".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 10, 20), 24));
+        d.gateway = Some(Ipv4Addr::new(192, 168, 10, 1));
+        d.dns = Some(Ipv4Addr::new(192, 168, 10, 20));
+        d.server.dhcp.enabled = true;
+        d.server.dhcp.network = Ipv4Net::new(Ipv4Addr::new(192, 168, 10, 0), 24);
+        d.server.dhcp.start = Ipv4Addr::new(192, 168, 10, 100);
+        d.server.dhcp.size = 50;
+        d.server.dhcp.gateway = Some(Ipv4Addr::new(192, 168, 10, 1));
+        d.server.dhcp.dns = Some(Ipv4Addr::new(192, 168, 10, 20));
+        d.server.dns.enabled = true;
+        d.server
+            .dns
+            .records
+            .push(("Server 1".to_string(), Ipv4Addr::new(192, 168, 10, 20)));
+        d.server
+            .dns
+            .records
+            .push(("Gateway 1".to_string(), Ipv4Addr::new(192, 168, 10, 30)));
+        d.server.http.enabled = true;
+        d.server.http.pages.push(WebPage {
+            path: "iot.html".to_string(),
+            title: "IoT-панель".to_string(),
+            body: "Управление IoT-устройствами через IoT Server.".to_string(),
+        });
+        d.server.iot.enabled = true;
+        d.server.iot.remote_api = true;
+        d.server.email.enabled = true;
+        d.server.email.domain = "nts.local".to_string();
+        d.server.email.users.push("admin@nts.local".to_string());
+        d.server.tftp.enabled = true;
+        d.server
+            .tftp
+            .files
+            .push(("config.txt".to_string(), "hostname SRV-Office\n".to_string()));
+        d.server.ntp.enabled = true;
+        d.server.aaa.enabled = true;
+        d.server.aaa.users.push(("admin".to_string(), "admin".to_string()));
+        d.server.ftp.enabled = true;
+        d.server
+            .ftp
+            .files
+            .push(("readme.txt".to_string(), "NTS FTP".to_string()));
+    }
+    for (id, name, ip, state) in [
+        (sensor, "Sensor 1", Ipv4Addr::new(192, 168, 10, 61), "on"),
+        (light, "Light 1", Ipv4Addr::new(192, 168, 10, 62), "off"),
+        (thermo, "Thermostat 1", Ipv4Addr::new(192, 168, 10, 63), "on"),
+    ] {
+        if let Some(d) = t.device_mut(id) {
+            d.name = name.to_string();
+            d.ports[0].ip = Some(Ipv4Net::new(ip, 24));
+            d.gateway = Some(Ipv4Addr::new(192, 168, 10, 1));
+            d.dns = Some(Ipv4Addr::new(192, 168, 10, 20));
+            d.iot.state = state.to_string();
+            d.iot.thing = name.to_string();
+        }
+    }
+    let _ = engine::iot_register(&mut t, cam, srv);
+    let _ = engine::iot_register(&mut t, sensor, gw);
+    let _ = engine::iot_register(&mut t, light, gw);
+    let _ = engine::iot_register(&mut t, thermo, srv);
+    t
+}
+
+fn parse_ip(s: &str) -> Option<Ipv4Addr> {
+    s.trim().parse().ok()
+}
+
+/// Запись BMP (24 бита) — снимок окна для проверки интерфейса.
+/// Демонстрационная топология IPTV: Sumavision → VLAN 100 → маршрутизатор → ПК.
+/// Демо защищённой беспроводной сети: Wi-Fi Router + сервер + ноутбук/смартфон.
+/// Демо Media Bridge: AP работает клиент-мостом к Wi-Fi Router,
+/// проводной ПК за точкой доступа попадает в LAN маршрутизатора.
+pub fn demo_bridge_topology() -> Topology {
+    let mut t = Topology::empty();
+    t.title = "Демо Media Bridge: AP-мост -> Wi-Fi Router".to_string();
+
+    let wr = t.add_device(DevKind::WifiRouter, (430.0, 240.0));
+    let srv = t.add_device(DevKind::Server, (430.0, 450.0));
+    let ap = t.add_device(DevKind::Wep3ax, (760.0, 240.0));
+    let pc = t.add_device(DevKind::Pc, (760.0, 440.0));
+    let lap = t.add_device(DevKind::Laptop, (220.0, 450.0));
+
+    // Проводные связи: Wi-Fi Router LAN -> сервер; Media Bridge AP -> ПК за мостом.
+    let _ = t.connect(
+        Endpoint { dev: wr, port: 1 },
+        Endpoint { dev: srv, port: 0 },
+        CableType::Straight,
+    );
+    let _ = t.connect(
+        Endpoint { dev: ap, port: 0 },
+        Endpoint { dev: pc, port: 0 },
+        CableType::Straight,
+    );
+
+    if let Some(d) = t.device_mut(wr) {
+        d.name = "Wi-Fi Router 1".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 100, 1), 24));
+        d.ensure_vlan(1).ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 50, 1), 24));
+        d.wireless.enabled = true;
+        d.wireless.mode = "ap".to_string();
+        d.wireless.ssid = "HomeWiFi".to_string();
+        d.wireless.security = "wpa2".to_string();
+        d.wireless.password = "secret123".to_string();
+        d.wireless.channel = 6;
+    }
+    if let Some(d) = t.device_mut(ap) {
+        d.name = "AP Media Bridge".to_string();
+        d.wireless.enabled = true;
+        d.wireless.mode = "client-bridge".to_string();
+        d.wireless.ssid = "HomeWiFi".to_string();
+        d.wireless.security = "wpa2".to_string();
+        d.wireless.password = "secret123".to_string();
+        d.wireless.channel = 6;
+    }
+    if let Some(d) = t.device_mut(srv) {
+        d.name = "Server Wi-Fi".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 50, 10), 24));
+        d.gateway = Some(Ipv4Addr::new(192, 168, 50, 1));
+        d.server.http.enabled = true;
+    }
+    if let Some(d) = t.device_mut(pc) {
+        d.name = "PC за мостом".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 50, 30), 24));
+        d.gateway = Some(Ipv4Addr::new(192, 168, 50, 1));
+    }
+    if let Some(d) = t.device_mut(lap) {
+        d.name = "Laptop Wi-Fi".to_string();
+        let widx = d.ports.iter().position(|p| p.media == PortMedia::Wireless).unwrap();
+        d.ports[widx].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 50, 20), 24));
+        d.gateway = Some(Ipv4Addr::new(192, 168, 50, 1));
+        d.wireless.enabled = true;
+        d.wireless.ssid = "HomeWiFi".to_string();
+        d.wireless.security = "wpa2".to_string();
+        d.wireless.password = "secret123".to_string();
+    }
+    t
+}
+
+pub fn demo_wifi_topology() -> Topology {
+    let mut t = Topology::empty();
+    t.title = "Демо Wi-Fi: беспроводной маршрутизатор + WPA2".to_string();
+
+    let wr = t.add_device(DevKind::WifiRouter, (430.0, 240.0));
+    let srv = t.add_device(DevKind::Server, (430.0, 450.0));
+    let lap = t.add_device(DevKind::Laptop, (260.0, 430.0));
+    let phone = t.add_device(DevKind::Smartphone, (600.0, 430.0));
+
+    // LAN-порт беспроводного маршрутизатора (индекс 1) -> сервер.
+    let _ = t.connect(
+        Endpoint { dev: wr, port: 1 },
+        Endpoint { dev: srv, port: 0 },
+        CableType::Straight,
+    );
+
+    if let Some(d) = t.device_mut(wr) {
+        d.name = "Wi-Fi Router 1".to_string();
+        d.ports[0].desc = "WAN 192.168.100.1/24".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 100, 1), 24));
+        d.ensure_vlan(1).ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 50, 1), 24));
+        d.wireless.enabled = true;
+        d.wireless.ssid = "HomeWiFi".to_string();
+        d.wireless.security = "wpa2".to_string();
+        d.wireless.password = "secret123".to_string();
+        d.wireless.channel = 6;
+        d.snmp.enabled = true;
+        d.snmp.location = "Wi-Fi lab".to_string();
+    }
+    if let Some(d) = t.device_mut(srv) {
+        d.name = "Server Wi-Fi".to_string();
+        d.ports[0].desc = "LAN 192.168.50.10".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 50, 10), 24));
+        d.gateway = Some(Ipv4Addr::new(192, 168, 50, 1));
+        d.dns = Some(Ipv4Addr::new(192, 168, 50, 1));
+        d.server.http.enabled = true;
+        d.server.dns.enabled = true;
+        d.server.dns.records.push(("server.wifi".to_string(), Ipv4Addr::new(192, 168, 50, 10)));
+    }
+    for (id, ip, name) in [
+        (lap, Ipv4Addr::new(192, 168, 50, 20), "Laptop Wi-Fi"),
+        (phone, Ipv4Addr::new(192, 168, 50, 21), "Smartphone Wi-Fi"),
+    ] {
+        if let Some(d) = t.device_mut(id) {
+            d.name = name.to_string();
+            let widx = d.ports.iter().position(|p| p.media == PortMedia::Wireless).unwrap();
+            d.ports[widx].desc = "Wi-Fi HomeWiFi (WPA2)".to_string();
+            d.ports[widx].ip = Some(Ipv4Net::new(ip, 24));
+            d.gateway = Some(Ipv4Addr::new(192, 168, 50, 1));
+            d.dns = Some(Ipv4Addr::new(192, 168, 50, 1));
+            d.wireless.enabled = true;
+            d.wireless.ssid = "HomeWiFi".to_string();
+            d.wireless.security = "wpa2".to_string();
+            d.wireless.password = "secret123".to_string();
+        }
+    }
+    t
+}
+
+pub fn demo_iptv_topology() -> Topology {
+    let mut t = Topology::empty();
+    t.title = "Демо IPTV: Sumavision + VLAN 100 + маршрутизация".to_string();
+
+    let head = t.add_device(DevKind::Sumavision, (230.0, 160.0));
+    let sw = t.add_device(DevKind::Mes2408, (230.0, 340.0));
+    let r = t.add_device(DevKind::Esr100, (600.0, 340.0));
+    let pc = t.add_device(DevKind::Pc, (600.0, 520.0));
+
+    let _ = t.connect(
+        Endpoint { dev: head, port: 0 },
+        Endpoint { dev: sw, port: 0 },
+        CableType::Straight,
+    );
+    let _ = t.connect(
+        Endpoint { dev: sw, port: 1 },
+        Endpoint { dev: r, port: 0 },
+        CableType::Straight,
+    );
+    let _ = t.connect(
+        Endpoint { dev: r, port: 1 },
+        Endpoint { dev: pc, port: 0 },
+        CableType::Straight,
+    );
+
+    if let Some(d) = t.device_mut(head) {
+        d.name = "Sumavision 1".to_string();
+        d.ports[0].desc = "IPTV multicast to switch".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 10, 10, 10), 24));
+        d.gateway = Some(Ipv4Addr::new(10, 10, 10, 1));
+        d.iptv.enabled = true;
+        d.iptv.package = "Базовый HD + RUTUBE".to_string();
+        d.iptv.rutube = true;
+        d.iptv.epg = true;
+        d.iptv.cas = true;
+        d.server.http.enabled = true;
+    }
+    if let Some(d) = t.device_mut(sw) {
+        d.name = "Switch IPTV".to_string();
+        d.ports[0].desc = "Headend".to_string();
+        d.ports[0].mode = PortMode::Access(100);
+        d.ports[1].desc = "Uplink to router".to_string();
+        d.ports[1].mode = PortMode::Access(100);
+        d.vlans.insert(100, Vlan::new(100));
+    }
+    if let Some(d) = t.device_mut(r) {
+        d.name = "Router IPTV".to_string();
+        d.ports[0].desc = "IPTV gateway 10.10.10.0/24".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 10, 10, 1), 24));
+        d.ports[1].desc = "Client LAN 10.10.20.0/24".to_string();
+        d.ports[1].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 10, 20, 1), 24));
+        d.routes.push(Route::static_route(
+            Ipv4Net::new(Ipv4Addr::new(10, 10, 20, 0), 24),
+            None,
+            Some("gi1/0/2".to_string()),
+        ));
+        d.snmp.enabled = true;
+        d.snmp.location = "IPTV lab".to_string();
+    }
+    if let Some(d) = t.device_mut(pc) {
+        d.name = "PC IPTV".to_string();
+        d.ports[0].desc = "IPTV client".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 10, 20, 50), 24));
+        d.gateway = Some(Ipv4Addr::new(10, 10, 20, 1));
+        d.dns = Some(Ipv4Addr::new(10, 10, 10, 10));
+    }
+    t
+}
+
+pub fn write_bmp(path: &Path, img: &egui::ColorImage) -> std::io::Result<()> {
+    let [w, h] = img.size;
+    let row = (w * 3 + 3) & !3;
+    let data_size = row * h;
+    let file_size = 54 + data_size;
+    let mut buf: Vec<u8> = Vec::with_capacity(file_size);
+    buf.extend_from_slice(b"BM");
+    buf.extend_from_slice(&(file_size as u32).to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&54u32.to_le_bytes());
+    buf.extend_from_slice(&40u32.to_le_bytes());
+    buf.extend_from_slice(&(w as i32).to_le_bytes());
+    buf.extend_from_slice(&(h as i32).to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&24u16.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&(data_size as u32).to_le_bytes());
+    buf.extend_from_slice(&2835i32.to_le_bytes());
+    buf.extend_from_slice(&2835i32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    for y in (0..h).rev() {
+        for x in 0..w {
+            let c = img.pixels[y * w + x];
+            buf.extend_from_slice(&[c.b(), c.g(), c.r()]);
+        }
+        for _ in 0..(row - w * 3) {
+            buf.push(0);
+        }
+    }
+    std::fs::write(path, buf)
+}
+
+
+#[cfg(test)]
+mod bridge_demo_tests {
+    use super::*;
+
+    fn wr(t: &Topology) -> DevId {
+        t.devices.values().find(|d| d.kind == DevKind::WifiRouter).unwrap().id
+    }
+    fn ap(t: &Topology) -> DevId {
+        t.devices.values().find(|d| d.kind == DevKind::Wep3ax).unwrap().id
+    }
+
+    #[test]
+    fn bridge_associates_to_upstream() {
+        let t = demo_bridge_topology();
+        let a = ap(&t);
+        let peer = engine::wireless_peer(&t, a).expect("bridge peer");
+        assert_eq!(peer.ap, wr(&t));
+        assert!(engine::wireless_clients_of(&t, wr(&t)).contains(&a));
+    }
+
+    #[test]
+    fn wired_pc_behind_bridge_reaches_server_and_laptop() {
+        let t = demo_bridge_topology();
+        let pc = t.devices.values().find(|d| d.name == "PC за мостом").unwrap().id;
+        let r1 = engine::simulate_ping(&t, pc, Ipv4Addr::new(192, 168, 50, 10), None);
+        assert!(r1.success, "pc->server: {}", r1.message);
+        let r2 = engine::simulate_ping(&t, pc, Ipv4Addr::new(192, 168, 50, 20), None);
+        assert!(r2.success, "pc->laptop: {}", r2.message);
+    }
+
+    #[test]
+    fn bridge_wrong_uplink_password_blocks() {
+        let mut t = demo_bridge_topology();
+        let a = ap(&t);
+        if let Some(d) = t.device_mut(a) {
+            d.wireless.password = "wrongpass".to_string();
+        }
+        assert!(engine::wireless_peer(&t, a).is_none());
+        let pc = t.devices.values().find(|d| d.name == "PC за мостом").unwrap().id;
+        let r = engine::simulate_ping(&t, pc, Ipv4Addr::new(192, 168, 50, 10), None);
+        assert!(!r.success, "ping через неподнятый мост должен падать: {}", r.message);
+    }
+
+    #[test]
+    fn bridge_project_roundtrip() {
+        let t = demo_bridge_topology();
+        let text = format::save(&t);
+        let back = format::load(&text).expect("bridge load");
+        let a = back.devices.values().find(|d| d.kind == DevKind::Wep3ax).unwrap();
+        assert_eq!(a.wireless.mode, "client-bridge");
+        assert!(engine::wireless_peer(&back, a.id).is_some());
+    }
+}
+
+#[cfg(test)]
+mod wifi_demo_tests {
+    use super::*;
+
+    fn wr_id(t: &Topology) -> DevId {
+        t.devices.values().find(|d| d.kind == DevKind::WifiRouter).unwrap().id
+    }
+    fn lap_id(t: &Topology) -> DevId {
+        t.devices.values().find(|d| d.kind == DevKind::Laptop).unwrap().id
+    }
+
+    #[test]
+    fn wifi_demo_clients_associate() {
+        let t = demo_wifi_topology();
+        let wr = wr_id(&t);
+        for d in t.devices.values() {
+            if d.kind.is_wireless_client() {
+                let peer = engine::wireless_peer(&t, d.id).expect("association");
+                assert_eq!(peer.ap, wr);
+                assert!(peer.signal >= 20);
+            }
+        }
+    }
+
+    #[test]
+    fn wifi_demo_ping_over_wireless() {
+        let t = demo_wifi_topology();
+        let lap = lap_id(&t);
+        let server = Ipv4Addr::new(192, 168, 50, 10);
+        let res = engine::simulate_ping(&t, lap, server, None);
+        assert!(res.success, "{}", res.message);
+        let phone_ip = Ipv4Addr::new(192, 168, 50, 21);
+        let res2 = engine::simulate_ping(&t, lap, phone_ip, None);
+        assert!(res2.success, "{}", res2.message);
+    }
+
+    #[test]
+    fn wifi_wrong_password_blocks() {
+        let mut t = demo_wifi_topology();
+        let lap = lap_id(&t);
+        if let Some(d) = t.device_mut(lap) {
+            d.wireless.password = "wrongpass".to_string();
+        }
+        assert!(engine::wireless_peer(&t, lap).is_none());
+        let reason = engine::wireless_block_reason(&t, lap).unwrap_or_default();
+        assert!(reason.contains("парол") || reason.contains("безопасности"), "{reason}");
+        let res = engine::simulate_ping(&t, lap, Ipv4Addr::new(192, 168, 50, 10), None);
+        assert!(!res.success, "ping must fail with wrong password: {}", res.message);
+    }
+
+    #[test]
+    fn wifi_open_network_allows_any_password() {
+        let mut t = demo_wifi_topology();
+        let wr = wr_id(&t);
+        let lap = lap_id(&t);
+        if let Some(d) = t.device_mut(wr) {
+            d.wireless.security = "open".to_string();
+        }
+        if let Some(d) = t.device_mut(lap) {
+            d.wireless.password = "whatever1".to_string();
+        }
+        assert!(engine::wireless_peer(&t, lap).is_some());
+    }
+
+    #[test]
+    fn wifi_project_roundtrip() {
+        let t = demo_wifi_topology();
+        let text = format::save(&t);
+        let back = format::load(&text).expect("wifi load");
+        let wr = back.devices.values().find(|d| d.kind == DevKind::WifiRouter).unwrap();
+        assert_eq!(wr.wireless.ssid, "HomeWiFi");
+        assert_eq!(wr.wireless.security, "wpa2");
+        assert_eq!(wr.wireless.password, "secret123");
+        let lap = back.devices.values().find(|d| d.kind == DevKind::Laptop).unwrap();
+        assert!(engine::wireless_peer(&back, lap.id).is_some());
+    }
+}
+
+#[cfg(test)]
+mod iptv_demo_tests {
+    use super::*;
+
+    #[test]
+    fn demo_iptv_has_sumavision_and_channels() {
+        let t = demo_iptv_topology();
+        let head = t
+            .devices
+            .values()
+            .find(|d| d.kind == DevKind::Sumavision)
+            .expect("Sumavision");
+        assert!(head.iptv.enabled);
+        assert!(head.iptv.channels.len() >= 10);
+        assert!(head.iptv.rutube);
+    }
+
+    #[test]
+    fn iptv_file_load_reaches_headend() {
+        let text = std::fs::read_to_string("demo_iptv.ept").expect("demo_iptv.ept");
+        let t = format::load(&text).expect("load demo_iptv.ept");
+        let head = t.devices.values().find(|d| d.kind == DevKind::Sumavision).unwrap();
+        let pc = t.devices.values().find(|d| d.kind == DevKind::Pc).unwrap();
+        assert!(head.iptv.enabled);
+        let res = engine::simulate_ping(&t, pc.id, engine::server_ip(head).unwrap(), None);
+        assert!(res.success, "ping failed: {}", res.message);
+    }
+
+    #[test]
+    fn iptv_project_roundtrip() {
+        let t = demo_iptv_topology();
+        let text = format::save(&t);
+        let back = format::load(&text).expect("IPTV project load");
+        let head = back
+            .devices
+            .values()
+            .find(|d| d.kind == DevKind::Sumavision)
+            .expect("Sumavision after load");
+        assert!(head.iptv.enabled);
+        assert_eq!(head.iptv.channels.len(), 12);
+        assert!(head.iptv.rutube);
+    }
+
+    #[test]
+    fn demo_iptv_client_reaches_headend() {
+        let t = demo_iptv_topology();
+        let head = t
+            .devices
+            .values()
+            .find(|d| d.kind == DevKind::Sumavision)
+            .unwrap();
+        let pc = t.devices.values().find(|d| d.kind == DevKind::Pc).unwrap();
+        let head_ip = engine::server_ip(head).unwrap();
+        let res = engine::simulate_ping(&t, pc.id, head_ip, None);
+        assert!(res.success, "ping: {}", res.message);
+    }
+}

@@ -1,0 +1,2392 @@
+//! Модель данных: оборудование NTS, порты, VLAN, маршруты, ACL,
+//! туннели, IPsec, SNMP, OSPF, STP и топология связей.
+//!
+//! Модуль не зависит от GUI — его можно тестировать отдельно.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::Ipv4Addr;
+
+pub type DevId = u64;
+pub type LinkId = u64;
+
+// ---------------------------------------------------------------------------
+// IP-адресация
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Ipv4Net {
+    pub addr: Ipv4Addr,
+    pub prefix: u8,
+}
+
+impl Ipv4Net {
+    pub fn new(addr: Ipv4Addr, prefix: u8) -> Self {
+        Self {
+            addr,
+            prefix: prefix.min(32),
+        }
+    }
+
+    /// Адрес сети (без хостовой части).
+    pub fn network(&self) -> Ipv4Addr {
+        let m = u32::from(self.mask());
+        Ipv4Addr::from(u32::from(self.addr) & m)
+    }
+
+    /// Сеть в виде host/prefix (для таблиц маршрутов и сообщений).
+    pub fn network_str(&self) -> String {
+        format!("{}/{}", self.network(), self.prefix)
+    }
+
+    pub fn host(ip: Ipv4Addr, prefix: u8) -> Self {
+        Self::new(ip, prefix)
+    }
+
+    pub fn mask(&self) -> Ipv4Addr {
+        prefix_to_mask(self.prefix)
+    }
+
+    pub fn contains(&self, ip: Ipv4Addr) -> bool {
+        let m = u32::from(self.mask());
+        (u32::from(ip) & m) == (u32::from(self.addr) & m)
+    }
+
+    pub fn broadcast(&self) -> Ipv4Addr {
+        let m = u32::from(self.mask());
+        Ipv4Addr::from((u32::from(self.addr) & m) | !m)
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        let (ip, p) = s.split_once('/')?;
+        let ip: Ipv4Addr = ip.trim().parse().ok()?;
+        let prefix: u8 = p.trim().parse().ok()?;
+        Some(Self::new(ip, prefix))
+    }
+}
+
+impl fmt::Display for Ipv4Net {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
+pub fn prefix_to_mask(prefix: u8) -> Ipv4Addr {
+    let p = prefix.min(32);
+    let m: u32 = if p == 0 { 0 } else { u32::MAX << (32 - p) };
+    Ipv4Addr::from(m)
+}
+
+pub fn mask_to_prefix(mask: Ipv4Addr) -> Option<u8> {
+    let m = u32::from(mask);
+    let ones = m.count_ones() as u8;
+    if prefix_to_mask(ones) == mask {
+        Some(ones)
+    } else {
+        None
+    }
+}
+
+pub fn parse_ip(s: &str) -> Option<Ipv4Addr> {
+    s.trim().parse().ok()
+}
+
+pub fn parse_net_token(s: &str) -> Option<Ipv4Net> {
+    let s = s.trim();
+    if let Some(net) = Ipv4Net::parse(s) {
+        return Some(net);
+    }
+    let ip: Ipv4Addr = s.parse().ok()?;
+    Some(Ipv4Net::new(ip, 32))
+}
+
+// ---------------------------------------------------------------------------
+// Оборудование NTS
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum DevKind {
+    Esr10,
+    Esr12v,
+    Esr20,
+    Esr100,
+    Esr200,
+    Esr1000,
+    Esr1200,
+    Esr1500,
+    Esr1700,
+    Mes2308,
+    Mes2408,
+    Mes2412,
+    Mes2424,
+    Mes2324,
+    Mes2308p,
+    Mes2408p,
+    Mes2412p,
+    Mes2424p,
+    Mes2324p,
+    Wep2ac,
+    Wep3ax,
+    Wep2acSmart,
+    Pc,
+    Laptop,
+    Server,
+    Printer,
+    Smartphone,
+    IpPhone,
+    Pbx,
+    IotCamera,
+    IotSensor,
+    IotThermostat,
+    IotLight,
+    HomeGateway,
+    Sumavision,
+    WifiRouter,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Category {
+    Routers,
+    Switches,
+    Wireless,
+    EndDevices,
+    Telephony,
+    Iot,
+    Iptv,
+}
+
+impl Category {
+    pub fn title_ru(self) -> &'static str {
+        match self {
+            Category::Routers => "Маршрутизаторы",
+            Category::Switches => "Коммутаторы",
+            Category::Wireless => "Беспроводное",
+            Category::EndDevices => "Конечные устройства",
+            Category::Telephony => "Телефония",
+            Category::Iot => "IoT",
+            Category::Iptv => "IPTV",
+        }
+    }
+
+    pub fn all() -> [Category; 7] {
+        [
+            Category::Routers,
+            Category::Switches,
+            Category::Wireless,
+            Category::EndDevices,
+            Category::Telephony,
+            Category::Iot,
+            Category::Iptv,
+        ]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PortMedia {
+    Copper,
+    Fiber,
+    Wireless,
+}
+
+impl DevKind {
+    pub const ALL: [DevKind; 36] = [
+        DevKind::Esr10,
+        DevKind::Esr12v,
+        DevKind::Esr20,
+        DevKind::Esr100,
+        DevKind::Esr200,
+        DevKind::Esr1000,
+        DevKind::Esr1200,
+        DevKind::Esr1500,
+        DevKind::Esr1700,
+        DevKind::Mes2308,
+        DevKind::Mes2408,
+        DevKind::Mes2412,
+        DevKind::Mes2424,
+        DevKind::Mes2324,
+        DevKind::Mes2308p,
+        DevKind::Mes2408p,
+        DevKind::Mes2412p,
+        DevKind::Mes2424p,
+        DevKind::Mes2324p,
+        DevKind::Wep2ac,
+        DevKind::Wep3ax,
+        DevKind::Wep2acSmart,
+        DevKind::Pc,
+        DevKind::Laptop,
+        DevKind::Server,
+        DevKind::Printer,
+        DevKind::Smartphone,
+        DevKind::IpPhone,
+        DevKind::Pbx,
+        DevKind::IotCamera,
+        DevKind::IotSensor,
+        DevKind::IotThermostat,
+        DevKind::IotLight,
+        DevKind::HomeGateway,
+        DevKind::Sumavision,
+        DevKind::WifiRouter,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            DevKind::Esr10 => "esr10",
+            DevKind::Esr12v => "esr12v",
+            DevKind::Esr20 => "esr20",
+            DevKind::Esr100 => "esr100",
+            DevKind::Esr200 => "esr200",
+            DevKind::Esr1000 => "esr1000",
+            DevKind::Esr1200 => "esr1200",
+            DevKind::Esr1500 => "esr1500",
+            DevKind::Esr1700 => "esr1700",
+            DevKind::Mes2308 => "mes2308",
+            DevKind::Mes2408 => "mes2408",
+            DevKind::Mes2412 => "mes2412",
+            DevKind::Mes2424 => "mes2424",
+            DevKind::Mes2324 => "mes2324",
+            DevKind::Mes2308p => "mes2308p",
+            DevKind::Mes2408p => "mes2408p",
+            DevKind::Mes2412p => "mes2412p",
+            DevKind::Mes2424p => "mes2424p",
+            DevKind::Mes2324p => "mes2324p",
+            DevKind::Wep2ac => "wep2ac",
+            DevKind::Wep3ax => "wep3ax",
+            DevKind::Wep2acSmart => "wep2acsmart",
+            DevKind::Pc => "pc",
+            DevKind::Laptop => "laptop",
+            DevKind::Server => "server",
+            DevKind::Printer => "printer",
+            DevKind::Smartphone => "smartphone",
+            DevKind::IpPhone => "ipphone",
+            DevKind::Pbx => "pbx",
+            DevKind::IotCamera => "iotcam",
+            DevKind::IotSensor => "iotsensor",
+            DevKind::IotThermostat => "iotthermo",
+            DevKind::IotLight => "iotlight",
+            DevKind::HomeGateway => "homegateway",
+            DevKind::Sumavision => "sumavision",
+            DevKind::WifiRouter => "wifirouter",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Option<DevKind> {
+        DevKind::ALL.iter().copied().find(|d| d.key() == k)
+    }
+
+    pub fn model(self) -> &'static str {
+        match self {
+            DevKind::Esr10 => "Router 5p",
+            DevKind::Esr12v => "Router 8p",
+            DevKind::Esr20 => "Router 8p+2SFP",
+            DevKind::Esr100 => "Router 10p+2SFP",
+            DevKind::Esr200 => "Router 12p+2SFP",
+            DevKind::Esr1000 => "Router 12p+4SFP",
+            DevKind::Esr1200 => "Router 10p+4SFP",
+            DevKind::Esr1500 => "Router 14p+4SFP",
+            DevKind::Esr1700 => "Router 16p+4SFP",
+            DevKind::Mes2308 => "Switch 8p+2SFP",
+            DevKind::Mes2408 => "Switch 10p+2SFP",
+            DevKind::Mes2412 => "Switch 12p+2SFP",
+            DevKind::Mes2424 => "Switch 24p+4SFP",
+            DevKind::Mes2324 => "Switch 24p+2SFP",
+            DevKind::Mes2308p => "Switch 8p PoE+2SFP",
+            DevKind::Mes2408p => "Switch 10p PoE+2SFP",
+            DevKind::Mes2412p => "Switch 12p PoE+2SFP",
+            DevKind::Mes2424p => "Switch 24p PoE+4SFP",
+            DevKind::Mes2324p => "Switch 24p PoE+2SFP",
+            DevKind::Wep2ac => "AP Wi-Fi 5",
+            DevKind::Wep3ax => "AP Wi-Fi 6",
+            DevKind::Wep2acSmart => "AP Wi-Fi 5 Smart",
+            DevKind::Pc => "PC",
+            DevKind::Laptop => "Laptop",
+            DevKind::Server => "Server",
+            DevKind::Printer => "Printer",
+            DevKind::Smartphone => "Smartphone",
+            DevKind::IpPhone => "IP Phone",
+            DevKind::Pbx => "PBX 4-port",
+            DevKind::IotCamera => "IP-камера",
+            DevKind::IotSensor => "IoT-датчик",
+            DevKind::IotThermostat => "Термостат",
+            DevKind::IotLight => "IoT-лампа",
+            DevKind::HomeGateway => "Home Gateway",
+            DevKind::Sumavision => "Sumavision IPTV",
+            DevKind::WifiRouter => "Router Wi-Fi 4p",
+        }
+    }
+
+    pub fn title_ru(self) -> &'static str {
+        match self {
+            DevKind::Esr10 => "Маршрутизатор 5 портов",
+            DevKind::Esr12v => "Маршрутизатор 8 портов",
+            DevKind::Esr20 => "Маршрутизатор 8 портов + 2 SFP",
+            DevKind::Esr100 => "Маршрутизатор 10 портов + 2 SFP",
+            DevKind::Esr200 => "Маршрутизатор 12 портов + 2 SFP",
+            DevKind::Esr1000 => "Маршрутизатор 12 портов + 4 SFP",
+            DevKind::Esr1200 => "Маршрутизатор 10 портов + 4 SFP",
+            DevKind::Esr1500 => "Маршрутизатор 14 портов + 4 SFP",
+            DevKind::Esr1700 => "Маршрутизатор 16 портов + 4 SFP",
+            DevKind::Mes2308 => "Коммутатор 8 портов + 2 SFP",
+            DevKind::Mes2408 => "Коммутатор 10 портов + 2 SFP",
+            DevKind::Mes2412 => "Коммутатор 12 портов + 2 SFP",
+            DevKind::Mes2424 => "Коммутатор 24 порта + 4 SFP",
+            DevKind::Mes2324 => "Коммутатор 24 порта + 2 SFP",
+            DevKind::Mes2308p => "Коммутатор 8 портов PoE + 2 SFP",
+            DevKind::Mes2408p => "Коммутатор 10 портов PoE + 2 SFP",
+            DevKind::Mes2412p => "Коммутатор 12 портов PoE + 2 SFP",
+            DevKind::Mes2424p => "Коммутатор 24 порта PoE + 4 SFP",
+            DevKind::Mes2324p => "Коммутатор 24 порта PoE + 2 SFP",
+            DevKind::Wep2ac => "Точка доступа Wi-Fi 5",
+            DevKind::Wep3ax => "Точка доступа Wi-Fi 6",
+            DevKind::Wep2acSmart => "Точка доступа Wi-Fi 5 Smart",
+            DevKind::Pc => "Персональный компьютер",
+            DevKind::Laptop => "Ноутбук",
+            DevKind::Server => "Сервер",
+            DevKind::Printer => "Сетевой принтер",
+            DevKind::Smartphone => "Смартфон",
+            DevKind::IpPhone => "IP-телефон",
+            DevKind::Pbx => "АТС 4 порта",
+            DevKind::IotCamera => "IP-камера",
+            DevKind::IotSensor => "IoT-датчик",
+            DevKind::IotThermostat => "IoT-термостат",
+            DevKind::IotLight => "IoT-лампа",
+            DevKind::HomeGateway => "IoT-шлюз Home Gateway",
+            DevKind::Sumavision => "IPTV-головная станция Sumavision",
+            DevKind::WifiRouter => "Беспроводной маршрутизатор Wi-Fi 6",
+        }
+    }
+
+    pub fn category(self) -> Category {
+        match self {
+            DevKind::Esr10
+            | DevKind::Esr12v
+            | DevKind::Esr20
+            | DevKind::Esr100
+            | DevKind::Esr200
+            | DevKind::Esr1000
+            | DevKind::Esr1200
+            | DevKind::Esr1500
+            | DevKind::Esr1700
+            | DevKind::WifiRouter => Category::Routers,
+            DevKind::Mes2308
+            | DevKind::Mes2408
+            | DevKind::Mes2412
+            | DevKind::Mes2424
+            | DevKind::Mes2324
+            | DevKind::Mes2308p
+            | DevKind::Mes2408p
+            | DevKind::Mes2412p
+            | DevKind::Mes2424p
+            | DevKind::Mes2324p => Category::Switches,
+            DevKind::Wep2ac | DevKind::Wep3ax | DevKind::Wep2acSmart => Category::Wireless,
+            DevKind::Pc
+            | DevKind::Laptop
+            | DevKind::Server
+            | DevKind::Printer
+            | DevKind::Smartphone => Category::EndDevices,
+            DevKind::IpPhone | DevKind::Pbx => Category::Telephony,
+            DevKind::IotCamera
+            | DevKind::IotSensor
+            | DevKind::IotThermostat
+            | DevKind::IotLight
+            | DevKind::HomeGateway => Category::Iot,
+            DevKind::Sumavision => Category::Iptv,
+        }
+    }
+
+    pub fn is_router(self) -> bool {
+        self.category() == Category::Routers
+    }
+
+    pub fn is_switch(self) -> bool {
+        self.category() == Category::Switches
+    }
+
+    /// Конечные устройства (включая телефонию и IoT).
+    pub fn is_end_device(self) -> bool {
+        matches!(
+            self.category(),
+            Category::EndDevices | Category::Telephony | Category::Iot
+        )
+    }
+
+    pub fn is_phone(self) -> bool {
+        self == DevKind::IpPhone
+    }
+
+    pub fn is_pbx(self) -> bool {
+        self == DevKind::Pbx
+    }
+
+    pub fn is_iot(self) -> bool {
+        matches!(
+            self,
+            DevKind::IotCamera
+                | DevKind::IotSensor
+                | DevKind::IotThermostat
+                | DevKind::IotLight
+        )
+    }
+
+    pub fn is_iot_gateway(self) -> bool {
+        self == DevKind::HomeGateway
+    }
+
+    pub fn is_server(self) -> bool {
+        matches!(self, DevKind::Server | DevKind::Sumavision)
+    }
+
+    pub fn is_wireless_router(self) -> bool {
+        self == DevKind::WifiRouter
+    }
+
+    /// Точка доступа в широком смысле: AP, беспроводной маршрутизатор, IoT-шлюз.
+    pub fn is_ap(self) -> bool {
+        matches!(
+            self,
+            DevKind::Wep2ac
+                | DevKind::Wep3ax
+                | DevKind::Wep2acSmart
+                | DevKind::WifiRouter
+                | DevKind::HomeGateway
+        )
+    }
+
+    pub fn has_wireless(self) -> bool {
+        self.is_ap() || matches!(self, DevKind::Laptop | DevKind::Smartphone)
+    }
+
+    pub fn is_wireless_client(self) -> bool {
+        matches!(self, DevKind::Laptop | DevKind::Smartphone)
+    }
+
+    pub fn is_computer(self) -> bool {
+        matches!(self, DevKind::Pc | DevKind::Laptop | DevKind::Server)
+    }
+
+    pub fn is_programmable(self) -> bool {
+        self.is_end_device() && self != DevKind::Pbx
+    }
+
+    pub fn supports_switchport(self) -> bool {
+        self.is_router() || self.is_switch()
+    }
+
+    pub fn supports_routing(self) -> bool {
+        self.is_router()
+    }
+
+    /// PoE-коммутаторы (модели с суффиксом PoE).
+    pub fn supports_poe(self) -> bool {
+        matches!(
+            self,
+            DevKind::Mes2308p
+                | DevKind::Mes2408p
+                | DevKind::Mes2412p
+                | DevKind::Mes2424p
+                | DevKind::Mes2324p
+        )
+    }
+
+    pub fn supports_sfp(self) -> bool {
+        self.port_specs()
+            .iter()
+            .any(|(_, m)| *m == PortMedia::Fiber)
+    }
+
+    pub fn default_prefix_name(self) -> &'static str {
+        match self.category() {
+            Category::Routers => match self {
+                DevKind::WifiRouter => "Wi-Fi Router ",
+                _ => "Router ",
+            },
+            Category::Switches => "Switch ",
+            Category::Wireless => "Access Point ",
+            Category::EndDevices => match self {
+                DevKind::Server => "Server ",
+                DevKind::Laptop => "Laptop ",
+                DevKind::Printer => "Printer ",
+                DevKind::Smartphone => "Smartphone ",
+                _ => "PC ",
+            },
+            Category::Telephony => {
+                if self.is_pbx() {
+                    "PBX "
+                } else {
+                    "IP Phone "
+                }
+            }
+            Category::Iptv => "Sumavision ",
+            Category::Iot => match self {
+                DevKind::HomeGateway => "Gateway ",
+                DevKind::IotCamera => "Camera ",
+                DevKind::IotSensor => "Sensor ",
+                DevKind::IotThermostat => "Thermostat ",
+                DevKind::IotLight => "Light ",
+                _ => "IoT ",
+            },
+        }
+    }
+
+    pub fn accent(self) -> (u8, u8, u8) {
+        match self {
+            DevKind::Esr10
+            | DevKind::Esr12v
+            | DevKind::Esr20
+            | DevKind::Esr100
+            | DevKind::Esr200
+            | DevKind::Esr1000
+            | DevKind::Esr1200
+            | DevKind::Esr1500
+            | DevKind::Esr1700 => (232, 122, 24),
+            DevKind::Mes2308
+            | DevKind::Mes2408
+            | DevKind::Mes2412
+            | DevKind::Mes2424
+            | DevKind::Mes2324 => (46, 134, 222),
+            DevKind::Mes2308p
+            | DevKind::Mes2408p
+            | DevKind::Mes2412p
+            | DevKind::Mes2424p
+            | DevKind::Mes2324p => (64, 164, 120),
+            DevKind::Wep2ac | DevKind::Wep3ax | DevKind::Wep2acSmart => (52, 172, 158),
+            DevKind::Pc => (170, 176, 188),
+            DevKind::Laptop => (150, 162, 182),
+            DevKind::Server => (150, 120, 220),
+            DevKind::Printer => (168, 158, 142),
+            DevKind::Smartphone => (120, 172, 214),
+            DevKind::IpPhone | DevKind::Pbx => (224, 166, 52),
+            DevKind::IotCamera
+            | DevKind::IotSensor
+            | DevKind::IotThermostat
+            | DevKind::IotLight => (94, 204, 160),
+            DevKind::HomeGateway => (86, 190, 232),
+            DevKind::Sumavision => (226, 92, 58),
+            DevKind::WifiRouter => (52, 172, 158),
+        }
+    }
+
+    /// Спецификация портов: (имя, тип среды)
+    pub fn port_specs(self) -> Vec<(String, PortMedia)> {
+        let gi = |n: usize| -> Vec<(String, PortMedia)> {
+            (1..=n)
+                .map(|i| (format!("gi1/0/{i}"), PortMedia::Copper))
+                .collect()
+        };
+        let sfp = |n: usize| -> Vec<(String, PortMedia)> {
+            (1..=n)
+                .map(|i| (format!("sfp1/0/{i}"), PortMedia::Fiber))
+                .collect()
+        };
+        let mut v: Vec<(String, PortMedia)> = Vec::new();
+        match self {
+            DevKind::Esr10 => v.extend(gi(5)),
+            DevKind::Esr12v => v.extend(gi(8)),
+            DevKind::Esr20 => {
+                v.extend(gi(8));
+                v.extend(sfp(2));
+            }
+            DevKind::Esr100 => {
+                v.extend(gi(10));
+                v.extend(sfp(2));
+            }
+            DevKind::Esr200 => {
+                v.extend(gi(12));
+                v.extend(sfp(2));
+            }
+            DevKind::Esr1000 => {
+                v.extend(gi(12));
+                v.extend(sfp(4));
+            }
+            DevKind::Esr1200 => {
+                v.extend(gi(10));
+                v.extend(sfp(4));
+            }
+            DevKind::Esr1500 => {
+                v.extend(gi(14));
+                v.extend(sfp(4));
+            }
+            DevKind::Esr1700 => {
+                v.extend(gi(16));
+                v.extend(sfp(4));
+            }
+            DevKind::Mes2308 => {
+                v.extend(gi(8));
+                v.extend(sfp(2));
+            }
+            DevKind::Mes2408 => {
+                v.extend(gi(10));
+                v.extend(sfp(2));
+            }
+            DevKind::Mes2412 => {
+                v.extend(gi(12));
+                v.extend(sfp(2));
+            }
+            DevKind::Mes2424 => {
+                v.extend(gi(24));
+                v.extend(sfp(4));
+            }
+            DevKind::Mes2324 => {
+                v.extend(gi(24));
+                v.extend(sfp(2));
+            }
+            DevKind::Mes2308p => {
+                v.extend(gi(8));
+                v.extend(sfp(2));
+            }
+            DevKind::Mes2408p => {
+                v.extend(gi(10));
+                v.extend(sfp(2));
+            }
+            DevKind::Mes2412p => {
+                v.extend(gi(12));
+                v.extend(sfp(2));
+            }
+            DevKind::Mes2424p => {
+                v.extend(gi(24));
+                v.extend(sfp(4));
+            }
+            DevKind::Mes2324p => {
+                v.extend(gi(24));
+                v.extend(sfp(2));
+            }
+            DevKind::Wep2ac | DevKind::Wep3ax | DevKind::Wep2acSmart => {
+                v.push(("gi1/0/1".to_string(), PortMedia::Copper));
+                v.push(("wlan0".to_string(), PortMedia::Wireless));
+            }
+            DevKind::Pbx => v.extend(gi(4)),
+            DevKind::HomeGateway => {
+                v.extend(gi(4));
+                v.push(("wlan0".to_string(), PortMedia::Wireless));
+            }
+            DevKind::Sumavision => {
+                v.extend(gi(4));
+                v.extend(sfp(2));
+            }
+            DevKind::WifiRouter => {
+                v.push(("gi1/0/1".to_string(), PortMedia::Copper));
+                for i in 2..=5 { v.push((format!("gi1/0/{i}"), PortMedia::Copper)); }
+                v.push(("wlan0".to_string(), PortMedia::Wireless));
+            }
+            DevKind::Laptop | DevKind::Smartphone => {
+                v.push(("eth0".to_string(), PortMedia::Copper));
+                v.push(("wlan0".to_string(), PortMedia::Wireless));
+            }
+            _ => v.push(("eth0".to_string(), PortMedia::Copper)),
+        }
+        v
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Порты
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum PortMode {
+    /// Маршрутизируемый порт (no switchport)
+    Routed,
+    Access(u16),
+    Trunk { native: u16, allowed: Vec<u16> },
+}
+
+impl PortMode {
+    pub fn label(&self) -> String {
+        match self {
+            PortMode::Routed => "routed".to_string(),
+            PortMode::Access(v) => format!("access {v}"),
+            PortMode::Trunk { native, allowed } => {
+                if allowed.is_empty() {
+                    format!("trunk native {native}, all")
+                } else {
+                    format!("trunk native {native}, {}", vlan_list_str(allowed))
+                }
+            }
+        }
+    }
+
+    pub fn is_trunk(&self) -> bool {
+        matches!(self, PortMode::Trunk { .. })
+    }
+}
+
+pub fn vlan_list_str(list: &[u16]) -> String {
+    if list.is_empty() {
+        return "all".to_string();
+    }
+    let mut sorted: Vec<u16> = list.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+pub fn parse_vlan_list(s: &str) -> Vec<u16> {
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = part.split_once('-') {
+            if let (Ok(a), Ok(b)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
+                for v in a..=b.max(a) {
+                    out.push(v);
+                }
+            }
+        } else if let Ok(v) = part.parse::<u16>() {
+            out.push(v);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+#[derive(Clone, Debug)]
+pub struct Port {
+    pub name: String,
+    pub mac: String,
+    pub media: PortMedia,
+    pub enabled: bool,
+    pub desc: String,
+    pub mode: PortMode,
+    pub ip: Option<Ipv4Net>,
+    pub acl_in: Option<String>,
+    pub acl_out: Option<String>,
+    pub ospf_area: Option<u32>,
+    pub crypto_map: Option<String>,
+}
+
+impl Port {
+    pub fn is_l3(&self) -> bool {
+        matches!(self.mode, PortMode::Routed)
+    }
+
+    pub fn vlan_of(&self) -> Option<u16> {
+        match &self.mode {
+            PortMode::Access(v) => Some(*v),
+            PortMode::Trunk { native, .. } => Some(*native),
+            PortMode::Routed => None,
+        }
+    }
+
+    pub fn carries(&self, vlan: Option<u16>) -> bool {
+        match &self.mode {
+            PortMode::Routed => vlan.is_none(),
+            PortMode::Access(v) => vlan.is_none() || vlan == Some(*v),
+            PortMode::Trunk { native, allowed } => {
+                let v = vlan.unwrap_or(*native);
+                allowed.is_empty() || allowed.contains(&v) || v == *native
+            }
+        }
+    }
+
+    pub fn status_str(&self) -> &'static str {
+        if self.enabled {
+            "up"
+        } else {
+            "administratively down"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VLAN
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct Vlan {
+    pub id: u16,
+    pub name: String,
+    pub ip: Option<Ipv4Net>,
+    pub enabled: bool,
+}
+
+impl Vlan {
+    pub fn new(id: u16) -> Self {
+        let name = if id == 1 {
+            "default".to_string()
+        } else {
+            format!("VLAN{id:04}")
+        };
+        Self {
+            id,
+            name,
+            ip: None,
+            enabled: true,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Маршруты
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RouteProto {
+    Connected,
+    Static,
+    Ospf,
+    Rip,
+}
+
+impl RouteProto {
+    pub fn code(self) -> &'static str {
+        match self {
+            RouteProto::Connected => "C",
+            RouteProto::Static => "S",
+            RouteProto::Ospf => "O",
+            RouteProto::Rip => "R",
+        }
+    }
+
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            RouteProto::Connected => "подключена",
+            RouteProto::Static => "статическая",
+            RouteProto::Ospf => "OSPF",
+            RouteProto::Rip => "RIP",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Route {
+    pub dest: Ipv4Net,
+    pub via: Option<Ipv4Addr>,
+    pub iface: Option<String>,
+    pub metric: u32,
+    pub proto: RouteProto,
+    pub admin: u8,
+}
+
+impl Route {
+    pub fn static_route(dest: Ipv4Net, via: Option<Ipv4Addr>, iface: Option<String>) -> Self {
+        Self {
+            dest,
+            via,
+            iface,
+            metric: 1,
+            proto: RouteProto::Static,
+            admin: 1,
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.dest.prefix == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ACL
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AclKind {
+    Standard,
+    Extended,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AclAction {
+    Permit,
+    Deny,
+}
+
+impl AclAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AclAction::Permit => "permit",
+            AclAction::Deny => "deny",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AclRule {
+    pub action: AclAction,
+    /// ip | icmp | tcp | udp
+    pub proto: String,
+    pub src: Option<Ipv4Net>,
+    pub dst: Option<Ipv4Net>,
+    pub dst_port: Option<u16>,
+}
+
+impl AclRule {
+    pub fn describe(&self) -> String {
+        let src = self
+            .src
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "any".to_string());
+        let dst = self
+            .dst
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "any".to_string());
+        match &self.dst_port {
+            Some(p) => format!("{} {} {} {} eq {}", self.action.as_str(), self.proto, src, dst, p),
+            None => format!("{} {} {} {}", self.action.as_str(), self.proto, src, dst),
+        }
+    }
+
+    pub fn matches(&self, proto: &str, src: Ipv4Addr, dst: Ipv4Addr, dport: Option<u16>) -> bool {
+        if self.proto != "ip" && self.proto != proto {
+            return false;
+        }
+        if let Some(s) = self.src {
+            if !s.contains(src) {
+                return false;
+            }
+        }
+        if let Some(d) = self.dst {
+            if !d.contains(dst) {
+                return false;
+            }
+        }
+        if let (Some(want), Some(got)) = (self.dst_port, dport) {
+            if want != got {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Acl {
+    pub name: String,
+    pub kind: AclKind,
+    pub rules: Vec<AclRule>,
+}
+
+impl Acl {
+    pub fn new(name: impl Into<String>, kind: AclKind) -> Self {
+        Self {
+            name: name.into(),
+            kind,
+            rules: Vec::new(),
+        }
+    }
+
+    /// Возвращает true, если трафик разрешён (нет правил — разрешено).
+    pub fn permits(&self, proto: &str, src: Ipv4Addr, dst: Ipv4Addr, dport: Option<u16>) -> bool {
+        for r in &self.rules {
+            if r.matches(proto, src, dst, dport) {
+                return r.action == AclAction::Permit;
+            }
+        }
+        true
+    }
+
+    pub fn kind_ru(&self) -> &'static str {
+        match self.kind {
+            AclKind::Standard => "standard",
+            AclKind::Extended => "extended",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Туннели
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TunnelMode {
+    Gre,
+    Ipip,
+}
+
+impl TunnelMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TunnelMode::Gre => "gre ip",
+            TunnelMode::Ipip => "ipip",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Tunnel {
+    pub id: u16,
+    pub mode: TunnelMode,
+    pub source: Option<Ipv4Addr>,
+    pub dest: Option<Ipv4Addr>,
+    pub ip: Option<Ipv4Net>,
+    pub enabled: bool,
+    pub keepalive: bool,
+}
+
+impl Tunnel {
+    pub fn new(id: u16) -> Self {
+        Self {
+            id,
+            mode: TunnelMode::Gre,
+            source: None,
+            dest: None,
+            ip: None,
+            enabled: true,
+            keepalive: false,
+        }
+    }
+
+    pub fn name(&self) -> String {
+        format!("tunnel{}", self.id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IPsec / VPN
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct CryptoMap {
+    pub name: String,
+    pub seq: u16,
+    pub peer: Ipv4Addr,
+    pub transform: String,
+    pub acl: Option<String>,
+    pub psk: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct IpsecCfg {
+    pub isakmp_policy: Option<String>,
+    pub transform_sets: Vec<String>,
+    pub maps: Vec<CryptoMap>,
+}
+
+impl IpsecCfg {
+    pub fn active_maps(&self) -> impl Iterator<Item = &CryptoMap> {
+        self.maps.iter().filter(|m| m.enabled)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SNMP
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct SnmpCfg {
+    pub enabled: bool,
+    pub community: String,
+    pub access: String,
+    pub location: String,
+    pub contact: String,
+    pub traps: bool,
+    pub host: Option<Ipv4Addr>,
+    pub version: String,
+}
+
+impl Default for SnmpCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            community: "public".to_string(),
+            access: "ro".to_string(),
+            location: String::new(),
+            contact: String::new(),
+            traps: false,
+            host: None,
+            version: "2c".to_string(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IP-телефония
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct VoipCfg {
+    /// sip | sccp
+    pub protocol: String,
+    /// внутренний номер
+    pub number: String,
+    /// адрес регистратора (АТС)
+    pub registrar: Option<Ipv4Addr>,
+    /// g711 | g729
+    pub codec: String,
+    pub registered: bool,
+    pub auto_answer: bool,
+}
+
+impl Default for VoipCfg {
+    fn default() -> Self {
+        Self {
+            protocol: "sip".to_string(),
+            number: String::new(),
+            registrar: None,
+            codec: "g711".to_string(),
+            registered: false,
+            auto_answer: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PbxCfg {
+    pub domain: String,
+    /// Статические расширения: номер -> IP телефона.
+    pub extensions: Vec<(String, Ipv4Addr)>,
+}
+
+impl Default for PbxCfg {
+    fn default() -> Self {
+        Self {
+            domain: "nts.local".to_string(),
+            extensions: Vec::new(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OSPF / STP
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct OspfCfg {
+    pub enabled: bool,
+    pub process: u16,
+    pub router_id: Option<Ipv4Addr>,
+    pub networks: Vec<(Ipv4Net, u32)>,
+}
+
+/// RIP (RIPv2): список сетей, версия, автосуммаризация.
+#[derive(Clone, Debug)]
+pub struct RipCfg {
+    pub enabled: bool,
+    pub version: u8,
+    pub networks: Vec<Ipv4Net>,
+    pub auto_summary: bool,
+    pub passive: Vec<String>,
+}
+
+impl Default for RipCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            version: 2,
+            networks: Vec::new(),
+            auto_summary: false,
+            passive: Vec::new(),
+        }
+    }
+}
+
+impl Default for OspfCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            process: 1,
+            router_id: None,
+            networks: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StpCfg {
+    pub enabled: bool,
+    pub priority: u16,
+    pub mode: String,
+}
+
+impl Default for StpCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            priority: 32768,
+            mode: "rstp".to_string(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Устройство
+// ---------------------------------------------------------------------------
+
+/// DHCP-пул сервера.
+#[derive(Clone, Debug)]
+pub struct DhcpCfg {
+    pub enabled: bool,
+    pub network: Ipv4Net,
+    pub start: Ipv4Addr,
+    pub size: u16,
+    pub gateway: Option<Ipv4Addr>,
+    pub dns: Option<Ipv4Addr>,
+    pub leases: Vec<(String, Ipv4Addr)>,
+}
+
+impl Default for DhcpCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            network: Ipv4Net::new(Ipv4Addr::new(192, 168, 1, 0), 24),
+            start: Ipv4Addr::new(192, 168, 1, 100),
+            size: 50,
+            gateway: None,
+            dns: None,
+            leases: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DnsCfg {
+    pub enabled: bool,
+    pub records: Vec<(String, Ipv4Addr)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct WebPage {
+    pub path: String,
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct HttpCfg {
+    pub enabled: bool,
+    pub https: bool,
+    pub pages: Vec<WebPage>,
+}
+
+impl Default for HttpCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            https: false,
+            pages: vec![WebPage {
+                path: "index.html".to_string(),
+                title: "NTS Server".to_string(),
+                body: "Добро пожаловать на сервер NTS.\n\
+                       Здесь можно разместить HTTP-страницу, включить IoT-сервис\n\
+                       и управлять устройствами через браузер."
+                    .to_string(),
+            }],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TftpCfg {
+    pub enabled: bool,
+    pub files: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Mail {
+    pub id: u32,
+    pub from: String,
+    pub to: String,
+    pub subject: String,
+    pub body: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct EmailCfg {
+    pub enabled: bool,
+    pub domain: String,
+    pub users: Vec<String>,
+    pub messages: Vec<Mail>,
+}
+
+impl Default for EmailCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            domain: "nts.local".to_string(),
+            users: Vec::new(),
+            messages: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FtpCfg {
+    pub enabled: bool,
+    pub username: String,
+    pub password: String,
+    pub files: Vec<(String, String)>,
+}
+
+impl Default for FtpCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            username: "admin".to_string(),
+            password: "admin".to_string(),
+            files: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NtpCfg {
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AaaCfg {
+    pub enabled: bool,
+    pub users: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct IotServiceCfg {
+    pub enabled: bool,
+    /// Remote Control API (в CPT 9.0.0 ограничен).
+    pub remote_api: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct IptvChannel {
+    pub number: u16,
+    pub name: String,
+    pub group: String,
+    pub multicast: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct IptvCfg {
+    pub enabled: bool,
+    pub rutube: bool,
+    pub epg: bool,
+    pub cas: bool,
+    pub package: String,
+    pub channels: Vec<IptvChannel>,
+}
+
+impl Default for IptvCfg {
+    fn default() -> Self {
+        let names = [
+            ("Первый", "Федеральные"),
+            ("Россия 1", "Федеральные"),
+            ("Матч ТВ", "Спорт"),
+            ("НТВ", "Федеральные"),
+            ("Пятый канал", "Федеральные"),
+            ("Россия К", "Познавательные"),
+            ("Карусель", "Детские"),
+            ("ОТР", "Федеральные"),
+            ("ТВЦ", "Федеральные"),
+            ("РЕН ТВ", "Развлекательные"),
+            ("Спас", "Познавательные"),
+            ("Звезда", "Познавательные"),
+        ];
+        let channels = names
+            .iter()
+            .enumerate()
+            .map(|(i, (name, group))| IptvChannel {
+                number: (i + 1) as u16,
+                name: (*name).to_string(),
+                group: (*group).to_string(),
+                multicast: format!("239.0.0.{}:1234", i + 1),
+                enabled: true,
+            })
+            .collect();
+        Self {
+            enabled: false,
+            rutube: true,
+            epg: true,
+            cas: true,
+            package: "Базовый HD".to_string(),
+            channels,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WirelessCfg {
+    /// Радио/адаптер включён.
+    pub enabled: bool,
+    pub ssid: String,
+    /// "open" | "wpa2" | "wpa3"
+    pub security: String,
+    pub password: String,
+    pub channel: u8,
+    /// Скрытая сеть (SSID не транслируется).
+    pub hidden: bool,
+    /// "ap" — точка доступа, "client-bridge" — Media Bridge к вышестоящей сети.
+    pub mode: String,
+}
+
+impl Default for WirelessCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ssid: String::new(),
+            security: "wpa2".to_string(),
+            password: String::new(),
+            channel: 6,
+            hidden: false,
+            mode: "ap".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ServerCfg {
+    pub dhcp: DhcpCfg,
+    pub dns: DnsCfg,
+    pub http: HttpCfg,
+    pub tftp: TftpCfg,
+    pub email: EmailCfg,
+    pub ftp: FtpCfg,
+    pub ntp: NtpCfg,
+    pub aaa: AaaCfg,
+    pub iot: IotServiceCfg,
+}
+
+/// Состояние IoT-устройства и его регистрация на сервере/шлюзе.
+#[derive(Clone, Debug)]
+pub struct IotCfg {
+    pub server: Option<DevId>,
+    pub registered: bool,
+    pub remote_control: bool,
+    pub state: String,
+    pub thing: String,
+}
+
+impl Default for IotCfg {
+    fn default() -> Self {
+        Self {
+            server: None,
+            registered: false,
+            remote_control: true,
+            state: "off".to_string(),
+            thing: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Device {
+    pub id: DevId,
+    pub kind: DevKind,
+    pub name: String,
+    pub pos: (f32, f32),
+    pub ports: Vec<Port>,
+    pub vlans: BTreeMap<u16, Vlan>,
+    pub routes: Vec<Route>,
+    pub acls: Vec<Acl>,
+    pub tunnels: Vec<Tunnel>,
+    pub ipsec: IpsecCfg,
+    pub snmp: SnmpCfg,
+    pub ospf: OspfCfg,
+    pub rip: RipCfg,
+    pub stp: StpCfg,
+    pub gateway: Option<Ipv4Addr>,
+    pub dns: Option<Ipv4Addr>,
+    pub saved_config: Option<String>,
+    pub voip: VoipCfg,
+    pub pbx: PbxCfg,
+    /// Серверные сервисы (DHCP, DNS, HTTP, TFTP, Email, FTP, NTP, AAA, IoT).
+    pub server: ServerCfg,
+    /// IPTV-головная станция Sumavision и клиентский портал.
+    pub iptv: IptvCfg,
+    /// Беспроводная конфигурация (точка доступа или клиент).
+    pub wireless: WirelessCfg,
+    /// IoT-регистрация устройства (для IoT-устройств и шлюзов).
+    pub iot: IotCfg,
+    /// Пользовательская программа устройства (мини-язык, как в PT).
+    pub program: String,
+}
+
+impl Device {
+    pub fn new(kind: DevKind, id: DevId, name: String, pos: (f32, f32)) -> Self {
+        let specs = kind.port_specs();
+        let mut ports = Vec::with_capacity(specs.len());
+        for (idx, (pname, media)) in specs.into_iter().enumerate() {
+            let mode = if kind == DevKind::WifiRouter {
+                if idx == 0 {
+                    PortMode::Routed
+                } else {
+                    PortMode::Access(1)
+                }
+            } else if kind.is_router() {
+                PortMode::Routed
+            } else if kind.is_switch() || kind.is_iot_gateway() {
+                PortMode::Access(1)
+            } else if kind == DevKind::Wep2ac
+                || kind == DevKind::Wep3ax
+                || kind == DevKind::Wep2acSmart
+            {
+                PortMode::Access(1)
+            } else {
+                PortMode::Routed
+            };
+            ports.push(Port {
+                name: pname,
+                mac: make_mac(id, idx),
+                media,
+                enabled: true,
+                desc: String::new(),
+                mode,
+                ip: None,
+                acl_in: None,
+                acl_out: None,
+                ospf_area: None,
+                crypto_map: None,
+            });
+        }
+        let mut vlans = BTreeMap::new();
+        if kind.is_switch() || kind.is_router() {
+            vlans.insert(1, Vlan::new(1));
+        }
+        let mut snmp = SnmpCfg::default();
+        snmp.location = "NTS lab".to_string();
+        let mut dev = Self {
+            id,
+            kind,
+            name,
+            pos,
+            ports,
+            vlans,
+            routes: Vec::new(),
+            acls: Vec::new(),
+            tunnels: Vec::new(),
+            ipsec: IpsecCfg::default(),
+            snmp,
+            ospf: OspfCfg::default(),
+            rip: RipCfg::default(),
+            stp: StpCfg::default(),
+            gateway: None,
+            dns: None,
+            saved_config: None,
+            voip: VoipCfg::default(),
+            pbx: PbxCfg::default(),
+            server: ServerCfg::default(),
+            iptv: IptvCfg::default(),
+            wireless: WirelessCfg::default(),
+            iot: IotCfg::default(),
+            program: String::new(),
+        };
+        if kind.is_ap() {
+            dev.wireless.enabled = true;
+            dev.wireless.ssid = "NTS-WiFi".to_string();
+            dev.wireless.security = "wpa2".to_string();
+            dev.wireless.password = "nts12345".to_string();
+            dev.wireless.channel = 6;
+        }
+        if kind.is_wireless_client() {
+            dev.wireless.enabled = true;
+        }
+        if kind == DevKind::Sumavision {
+            dev.iptv.enabled = true;
+            dev.server.http.enabled = true;
+        }
+        if kind.is_iot_gateway() {
+            dev.server.iot.enabled = true;
+            dev.server.http.enabled = true;
+            dev.server.dhcp.enabled = false;
+        }
+        dev
+    }
+
+    pub fn model(&self) -> &'static str {
+        self.kind.model()
+    }
+
+    pub fn port_index(&self, name: &str) -> Option<usize> {
+        let n = normalize_ifname(name);
+        self.ports.iter().position(|p| normalize_ifname(&p.name) == n)
+    }
+
+    pub fn port_mut(&mut self, idx: usize) -> &mut Port {
+        &mut self.ports[idx]
+    }
+
+    pub fn l3_ifaces(&self) -> Vec<(String, Ipv4Net)> {
+        let mut v = Vec::new();
+        for p in &self.ports {
+            if p.is_l3() {
+                if let Some(ip) = p.ip {
+                    v.push((p.name.clone(), ip));
+                }
+            }
+        }
+        for (id, vlan) in &self.vlans {
+            if let Some(ip) = vlan.ip {
+                v.push((format!("vlan{id}"), ip));
+            }
+        }
+        for t in &self.tunnels {
+            if let Some(ip) = t.ip {
+                if t.enabled {
+                    v.push((t.name(), ip));
+                }
+            }
+        }
+        v
+    }
+
+    pub fn iface_ip(&self, iface: &str) -> Option<Ipv4Net> {
+        let n = normalize_ifname(iface);
+        if let Some(rest) = n.strip_prefix("vlan") {
+            if let Ok(id) = rest.parse::<u16>() {
+                return self.vlans.get(&id).and_then(|v| v.ip);
+            }
+        }
+        if let Some(rest) = n.strip_prefix("tunnel") {
+            if let Ok(id) = rest.parse::<u16>() {
+                return self.tunnels.iter().find(|t| t.id == id).and_then(|t| t.ip);
+            }
+        }
+        self.ports
+            .iter()
+            .find(|p| normalize_ifname(&p.name) == n)
+            .and_then(|p| p.ip)
+    }
+
+    pub fn interface_exists(&self, iface: &str) -> bool {
+        let n = normalize_ifname(iface);
+        if let Some(rest) = n.strip_prefix("vlan") {
+            return rest.parse::<u16>().is_ok();
+        }
+        if let Some(rest) = n.strip_prefix("tunnel") {
+            return rest.parse::<u16>().is_ok();
+        }
+        self.ports.iter().any(|p| normalize_ifname(&p.name) == n)
+    }
+
+    /// Подключённые сети (ip/prefix + интерфейс)
+    pub fn connected_nets(&self) -> Vec<(Ipv4Net, String)> {
+        let mut v = Vec::new();
+        for p in &self.ports {
+            if p.enabled && p.is_l3() {
+                if let Some(ip) = p.ip {
+                    v.push((ip, p.name.clone()));
+                }
+            }
+        }
+        for (id, vlan) in &self.vlans {
+            if vlan.enabled {
+                if let Some(ip) = vlan.ip {
+                    v.push((ip, format!("vlan{id}")));
+                }
+            }
+        }
+        for t in &self.tunnels {
+            if t.enabled {
+                if let Some(ip) = t.ip {
+                    v.push((ip, t.name()));
+                }
+            }
+        }
+        v
+    }
+
+    pub fn local_route(&self, dst: Ipv4Addr) -> Option<(Ipv4Net, String)> {
+        let mut best: Option<(Ipv4Net, String)> = None;
+        for (net, iface) in self.connected_nets() {
+            if net.contains(dst) {
+                if best.as_ref().map(|(b, _)| net.prefix > b.prefix).unwrap_or(true) {
+                    best = Some((net, iface));
+                }
+            }
+        }
+        best
+    }
+
+    /// Поиск маршрута: возвращает (префикс, шлюз, интерфейс, протокол)
+    pub fn route_lookup(&self, dst: Ipv4Addr) -> Option<Route> {
+        if let Some((net, iface)) = self.local_route(dst) {
+            return Some(Route {
+                dest: Ipv4Net {
+                    addr: net.network(),
+                    prefix: net.prefix,
+                },
+                via: None,
+                iface: Some(iface),
+                metric: 0,
+                proto: RouteProto::Connected,
+                admin: 0,
+            });
+        }
+        let mut best: Option<&Route> = None;
+        for r in &self.routes {
+            if !r.dest.contains(dst) {
+                continue;
+            }
+            match best {
+                None => best = Some(r),
+                Some(b) => {
+                    if r.dest.prefix > b.dest.prefix
+                        || (r.dest.prefix == b.dest.prefix
+                            && (r.admin, r.metric) < (b.admin, b.metric))
+                    {
+                        best = Some(r);
+                    }
+                }
+            }
+        }
+        best.cloned()
+    }
+
+    pub fn has_vlan(&self, id: u16) -> bool {
+        self.vlans.contains_key(&id)
+    }
+
+    pub fn ensure_vlan(&mut self, id: u16) -> &mut Vlan {
+        self.vlans.entry(id).or_insert_with(|| Vlan::new(id))
+    }
+
+    pub fn acl(&self, name: &str) -> Option<&Acl> {
+        self.acls
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(name) || a.name == name)
+    }
+
+    pub fn acl_mut(&mut self, name: &str) -> Option<&mut Acl> {
+        self.acls
+            .iter_mut()
+            .find(|a| a.name.eq_ignore_ascii_case(name) || a.name == name)
+    }
+
+    pub fn tunnel(&self, id: u16) -> Option<&Tunnel> {
+        self.tunnels.iter().find(|t| t.id == id)
+    }
+
+    pub fn tunnel_mut(&mut self, id: u16) -> Option<&mut Tunnel> {
+        self.tunnels.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn version_line(&self) -> String {
+        match self.kind.category() {
+            Category::Routers => format!(
+                "NTS Router Software, Version 1.12.0 build 27, {}",
+                self.model()
+            ),
+            Category::Switches => format!(
+                "NTS Switch Software, Version 1.1.4 build 12, {}",
+                self.model()
+            ),
+            Category::Wireless => format!("NTS Access Point Software, Version 1.9.2, {}", self.model()),
+            Category::EndDevices => format!("{} host software", self.model()),
+            Category::Telephony => format!("NTS PBX Software, Version 1.4.1, {}", self.model()),
+            Category::Iot => format!("NTS IoT Software, Version 1.0.3, {}", self.model()),
+            Category::Iptv => format!("Sumavision IPTV Software, Version 3.8.1, {}", self.model()),
+        }
+    }
+
+    pub fn running_config(&self) -> String {
+        let mut s = String::new();
+        s.push_str("! NTS configuration\n!\n");
+        s.push_str(&format!("hostname {}\n", self.name));
+        s.push_str("!\n");
+        if self.kind.is_phone() {
+            s.push_str(&format!("protocol {}\n", self.voip.protocol));
+            if !self.voip.number.is_empty() {
+                s.push_str(&format!("number {}\n", self.voip.number));
+            }
+            if let Some(r) = self.voip.registrar {
+                s.push_str(&format!("sip-server {r}\n"));
+            }
+            s.push_str(&format!("codec {}\n!\n", self.voip.codec));
+        }
+        if self.kind.is_pbx() {
+            s.push_str(&format!("domain {}\n", self.pbx.domain));
+            for (num, ip) in &self.pbx.extensions {
+                s.push_str(&format!("extension {num} {ip}\n"));
+            }
+            s.push_str("!\n");
+        }
+        if !self.program.is_empty() {
+            s.push_str("!\nprogram\n");
+            for line in self.program.lines() {
+                s.push_str(&format!(" {line}\n"));
+            }
+            s.push_str("!\n");
+        }
+        for (id, vlan) in &self.vlans {
+            if *id == 1 {
+                continue;
+            }
+            s.push_str(&format!("vlan {}\n name {}\n!\n", vlan.id, vlan.name));
+        }
+        for p in &self.ports {
+            if p.desc.is_empty()
+                && p.is_l3()
+                && p.ip.is_none()
+                && p.acl_in.is_none()
+                && p.acl_out.is_none()
+                && p.enabled
+                && p.mode == PortMode::Routed
+                && p.ospf_area.is_none()
+            {
+                continue;
+            }
+            s.push_str(&format!("interface {}\n", p.name));
+            if !p.desc.is_empty() {
+                s.push_str(&format!(" description {}\n", p.desc));
+            }
+            if !p.enabled {
+                s.push_str(" shutdown\n");
+            }
+            match &p.mode {
+                PortMode::Routed => {
+                    if self.kind.supports_switchport() {
+                        s.push_str(" no switchport\n");
+                    }
+                    if let Some(ip) = p.ip {
+                        s.push_str(&format!(
+                            " ip address {} {}\n",
+                            ip.addr,
+                            ip.mask()
+                        ));
+                    }
+                }
+                PortMode::Access(v) => {
+                    s.push_str(" switchport mode access\n");
+                    s.push_str(&format!(" switchport access vlan {v}\n"));
+                }
+                PortMode::Trunk { native, allowed } => {
+                    s.push_str(" switchport mode trunk\n");
+                    if *native != 1 {
+                        s.push_str(&format!(" switchport trunk native vlan {native}\n"));
+                    }
+                    if !allowed.is_empty() {
+                        s.push_str(&format!(
+                            " switchport trunk allowed vlan {}\n",
+                            vlan_list_str(allowed)
+                        ));
+                    }
+                }
+            }
+            if let Some(a) = &p.acl_in {
+                s.push_str(&format!(" ip access-group {a} in\n"));
+            }
+            if let Some(a) = &p.acl_out {
+                s.push_str(&format!(" ip access-group {a} out\n"));
+            }
+            if let Some(area) = p.ospf_area {
+                s.push_str(&format!(" ip ospf {} area {}\n", self.ospf.process, area));
+            }
+            s.push_str("!\n");
+        }
+        for (id, vlan) in &self.vlans {
+            if let Some(ip) = vlan.ip {
+                s.push_str(&format!("interface vlan{}\n", id));
+                if !vlan.enabled {
+                    s.push_str(" shutdown\n");
+                }
+                s.push_str(&format!(" ip address {} {}\n!\n", ip.addr, ip.mask()));
+            }
+        }
+        for t in &self.tunnels {
+            s.push_str(&format!("interface tunnel{}\n", t.id));
+            if !t.enabled {
+                s.push_str(" shutdown\n");
+            }
+            s.push_str(&format!(" tunnel mode {}\n", t.mode.as_str()));
+            if let Some(src) = t.source {
+                s.push_str(&format!(" tunnel source {src}\n"));
+            }
+            if let Some(dst) = t.dest {
+                s.push_str(&format!(" tunnel destination {dst}\n"));
+            }
+            if let Some(ip) = t.ip {
+                s.push_str(&format!(" ip address {} {}\n", ip.addr, ip.mask()));
+            }
+            s.push_str("!\n");
+        }
+        if self.kind.supports_routing() {
+            for r in &self.routes {
+                if r.proto != RouteProto::Static {
+                    continue;
+                }
+                let via = r
+                    .via
+                    .map(|v| v.to_string())
+                    .or_else(|| r.iface.clone())
+                    .unwrap_or_else(|| "0.0.0.0".to_string());
+                s.push_str(&format!(
+                    "ip route {} {} {}\n",
+                    r.dest.addr,
+                    r.dest.mask(),
+                    via
+                ));
+            }
+            if !self.routes.is_empty() {
+                s.push_str("!\n");
+            }
+        }
+        for a in &self.acls {
+            s.push_str(&format!(
+                "ip access-list {} {}\n",
+                a.kind_ru(),
+                a.name
+            ));
+            for r in &a.rules {
+                s.push_str(&format!(" {}\n", r.describe()));
+            }
+            s.push_str("!\n");
+        }
+        if self.ospf.enabled {
+            s.push_str(&format!("router ospf {}\n", self.ospf.process));
+            if let Some(rid) = self.ospf.router_id {
+                s.push_str(&format!(" router-id {rid}\n"));
+            }
+            for (net, area) in &self.ospf.networks {
+                s.push_str(&format!(
+                    " network {} {} area {}\n",
+                    net.addr,
+                    wildcard(net.prefix),
+                    area
+                ));
+            }
+            s.push_str("!\n");
+        }
+        if self.rip.enabled {
+            s.push_str("router rip\n");
+            s.push_str(&format!(" version {}\n", self.rip.version));
+            for net in &self.rip.networks {
+                s.push_str(&format!(" network {}\n", net.network()));
+            }
+            if self.rip.auto_summary {
+                s.push_str(" auto-summary\n");
+            } else {
+                s.push_str(" no auto-summary\n");
+            }
+            for p in &self.rip.passive {
+                s.push_str(&format!(" passive-interface {p}\n"));
+            }
+            s.push_str("!\n");
+        }
+        if !self.ipsec.maps.is_empty() || self.ipsec.isakmp_policy.is_some() {
+            if let Some(p) = &self.ipsec.isakmp_policy {
+                s.push_str(&format!("crypto isakmp policy {}\n", p));
+            }
+            for ts in &self.ipsec.transform_sets {
+                s.push_str(&format!("crypto ipsec transform-set {}\n", ts));
+            }
+            for m in &self.ipsec.maps {
+                s.push_str(&format!(
+                    "crypto map {} {} ipsec-isakmp\n",
+                    m.name, m.seq
+                ));
+                s.push_str(&format!(" set peer {}\n", m.peer));
+                s.push_str(&format!(" set transform-set {}\n", m.transform));
+                if let Some(acl) = &m.acl {
+                    s.push_str(&format!(" match address {acl}\n"));
+                }
+                s.push_str(&format!(" set psk {}\n", m.psk));
+            }
+            s.push_str("!\n");
+        }
+        if self.kind.has_wireless() && (self.wireless.enabled || !self.wireless.ssid.is_empty()) {
+            if self.wireless.enabled {
+                s.push_str("wireless enable\n");
+            } else {
+                s.push_str("wireless disable\n");
+            }
+            if !self.wireless.ssid.is_empty() {
+                let sec = self.wireless.security.to_lowercase();
+                s.push_str(&format!("wireless ssid {}\n", self.wireless.ssid));
+                s.push_str(&format!("wireless security {sec}\n"));
+                if sec != "open" && !self.wireless.password.is_empty() {
+                    s.push_str(&format!("wireless password {}\n", self.wireless.password));
+                }
+                s.push_str(&format!("wireless channel {}\n", self.wireless.channel));
+                if self.wireless.mode == "client-bridge" {
+                    s.push_str("wireless mode client-bridge\n");
+                }
+                if self.wireless.hidden {
+                    s.push_str("wireless hidden\n");
+                }
+            }
+            s.push_str("!\n");
+        }
+        if self.snmp.enabled {
+            s.push_str(&format!(
+                "snmp-server community {} {}\n",
+                self.snmp.community, self.snmp.access
+            ));
+            if !self.snmp.location.is_empty() {
+                s.push_str(&format!("snmp-server location {}\n", self.snmp.location));
+            }
+            if !self.snmp.contact.is_empty() {
+                s.push_str(&format!("snmp-server contact {}\n", self.snmp.contact));
+            }
+            if self.snmp.traps {
+                s.push_str("snmp-server enable traps\n");
+            }
+            if let Some(h) = self.snmp.host {
+                s.push_str(&format!(
+                    "snmp-server host {} version {} {}\n",
+                    h, self.snmp.version, self.snmp.community
+                ));
+            }
+        }
+        if self.stp.enabled && self.kind.is_switch() {
+            s.push_str(&format!(
+                "spanning-tree mode {}\nspanning-tree priority {}\n",
+                self.stp.mode, self.stp.priority
+            ));
+        }
+        s.push_str("end\n");
+        s
+    }
+
+    /// Короткое описание для инспектора/палитры
+    pub fn short_desc(&self) -> String {
+        let up = self.ports.iter().filter(|p| p.enabled).count();
+        format!("{} · {} портов · up {}", self.model(), self.ports.len(), up)
+    }
+}
+
+fn wildcard(prefix: u8) -> Ipv4Addr {
+    let m = u32::from(prefix_to_mask(prefix));
+    Ipv4Addr::from(!m)
+}
+
+pub fn make_mac(dev: DevId, port: usize) -> String {
+    let d = dev as u64;
+    format!(
+        "02:00:{:02X}:{:02X}:{:02X}:{:02X}",
+        (d >> 16) & 0xFF,
+        (d >> 8) & 0xFF,
+        d & 0xFF,
+        port & 0xFF
+    )
+}
+
+/// Нормализация имён интерфейсов: GigabitEthernet1/0/1 -> gi1/0/1,
+/// Vlan 10 -> vlan10, Tunnel 2 -> tunnel2.
+pub fn normalize_ifname(name: &str) -> String {
+    let s = name.trim().to_lowercase().replace(' ', "");
+    let s = s
+        .replace("gigabitethernet", "gi")
+        .replace("fastethernet", "fa")
+        .replace("tengigabitethernet", "te")
+        .replace("ethernet", "eth");
+    if let Some(rest) = s.strip_prefix("vlan") {
+        return format!("vlan{}", rest.trim_start_matches('0').to_string().if_empty("0"));
+    }
+    if let Some(rest) = s.strip_prefix("tunnel") {
+        return format!("tunnel{}", rest.trim_start_matches('0').to_string().if_empty("0"));
+    }
+    s
+}
+
+trait IfEmpty {
+    fn if_empty(self, alt: &str) -> String;
+}
+
+impl IfEmpty for String {
+    fn if_empty(self, alt: &str) -> String {
+        if self.is_empty() {
+            alt.to_string()
+        } else {
+            self
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Связи и топология
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CableType {
+    Straight,
+    Crossover,
+    Fiber,
+}
+
+impl CableType {
+    pub fn key(self) -> &'static str {
+        match self {
+            CableType::Straight => "straight",
+            CableType::Crossover => "crossover",
+            CableType::Fiber => "fiber",
+        }
+    }
+
+    pub fn from_key(k: &str) -> CableType {
+        match k {
+            "crossover" => CableType::Crossover,
+            "fiber" => CableType::Fiber,
+            _ => CableType::Straight,
+        }
+    }
+
+    pub fn title_ru(self) -> &'static str {
+        match self {
+            CableType::Straight => "Прямой кабель",
+            CableType::Crossover => "Кросс-кабель",
+            CableType::Fiber => "Оптический патч-корд",
+        }
+    }
+
+    pub fn compatible(self, a: PortMedia, b: PortMedia) -> bool {
+        match self {
+            CableType::Fiber => a == PortMedia::Fiber && b == PortMedia::Fiber,
+            CableType::Straight | CableType::Crossover => {
+                matches!(a, PortMedia::Copper | PortMedia::Wireless)
+                    && matches!(b, PortMedia::Copper | PortMedia::Wireless)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Endpoint {
+    pub dev: DevId,
+    pub port: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Link {
+    pub id: LinkId,
+    pub a: Endpoint,
+    pub b: Endpoint,
+    pub cable: CableType,
+}
+
+impl Link {
+    pub fn other(&self, dev: DevId, port: usize) -> Option<Endpoint> {
+        if self.a.dev == dev && self.a.port == port {
+            Some(self.b)
+        } else if self.b.dev == dev && self.b.port == port {
+            Some(self.a)
+        } else {
+            None
+        }
+    }
+
+    pub fn touches(&self, dev: DevId) -> bool {
+        self.a.dev == dev || self.b.dev == dev
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Topology {
+    pub title: String,
+    pub devices: BTreeMap<DevId, Device>,
+    pub links: Vec<Link>,
+    pub next_id: DevId,
+    pub next_link_id: LinkId,
+}
+
+impl Default for Topology {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl Topology {
+    pub fn empty() -> Self {
+        Self {
+            title: "Новая топология".to_string(),
+            devices: BTreeMap::new(),
+            links: Vec::new(),
+            next_id: 1,
+            next_link_id: 1,
+        }
+    }
+
+    pub fn add_device(&mut self, kind: DevKind, pos: (f32, f32)) -> DevId {
+        let id = self.next_id;
+        self.next_id += 1;
+        let prefix = kind.default_prefix_name();
+        let mut n = 1;
+        loop {
+            let candidate = format!("{prefix}{n}");
+            if !self.devices.values().any(|d| d.name == candidate) {
+                break;
+            }
+            n += 1;
+        }
+        let name = format!("{prefix}{n}");
+        let dev = Device::new(kind, id, name, pos);
+        self.devices.insert(id, dev);
+        id
+    }
+
+    pub fn remove_device(&mut self, id: DevId) {
+        self.devices.remove(&id);
+        self.links.retain(|l| l.a.dev != id && l.b.dev != id);
+    }
+
+    pub fn device(&self, id: DevId) -> Option<&Device> {
+        self.devices.get(&id)
+    }
+
+    pub fn device_mut(&mut self, id: DevId) -> Option<&mut Device> {
+        self.devices.get_mut(&id)
+    }
+
+    pub fn unique_name(&self, prefix: &str) -> String {
+        let mut n = 1;
+        loop {
+            let c = format!("{prefix}{n}");
+            if !self.devices.values().any(|d| d.name == c) {
+                return c;
+            }
+            n += 1;
+        }
+    }
+
+    pub fn port_is_free(&self, dev: DevId, port: usize) -> bool {
+        !self
+            .links
+            .iter()
+            .any(|l| (l.a.dev == dev && l.a.port == port) || (l.b.dev == dev && l.b.port == port))
+    }
+
+    pub fn link_at_port(&self, dev: DevId, port: usize) -> Option<&Link> {
+        self.links.iter().find(|l| {
+            (l.a.dev == dev && l.a.port == port) || (l.b.dev == dev && l.b.port == port)
+        })
+    }
+
+    pub fn connect(
+        &mut self,
+        a: Endpoint,
+        b: Endpoint,
+        cable: CableType,
+    ) -> Result<LinkId, String> {
+        if a.dev == b.dev && a.port == b.port {
+            return Err("Нельзя соединить порт сам с собой".to_string());
+        }
+        if !self.port_is_free(a.dev, a.port) {
+            return Err("Порт уже занят".to_string());
+        }
+        if !self.port_is_free(b.dev, b.port) {
+            return Err("Порт уже занят".to_string());
+        }
+        let (pa, pb) = {
+            let da = self
+                .devices
+                .get(&a.dev)
+                .ok_or_else(|| "Устройство не найдено".to_string())?;
+            let db = self
+                .devices
+                .get(&b.dev)
+                .ok_or_else(|| "Устройство не найдено".to_string())?;
+            (
+                da.ports
+                    .get(a.port)
+                    .ok_or_else(|| "Порт не найден".to_string())?
+                    .clone(),
+                db.ports
+                    .get(b.port)
+                    .ok_or_else(|| "Порт не найден".to_string())?
+                    .clone(),
+            )
+        };
+        if !cable.compatible(pa.media, pb.media) {
+            return Err(format!(
+                "Кабель «{}» не подходит для портов {} и {}",
+                cable.title_ru(),
+                pa.name,
+                pb.name
+            ));
+        }
+        let id = self.next_link_id;
+        self.next_link_id += 1;
+        self.links.push(Link { id, a, b, cable });
+        Ok(id)
+    }
+
+    pub fn disconnect(&mut self, link_id: LinkId) {
+        self.links.retain(|l| l.id != link_id);
+    }
+
+    pub fn links_of(&self, dev: DevId) -> Vec<&Link> {
+        self.links.iter().filter(|l| l.touches(dev)).collect()
+    }
+
+    pub fn neighbors(&self, dev: DevId) -> Vec<(usize, DevId, usize)> {
+        let mut out = Vec::new();
+        for l in self.links.iter().filter(|l| l.touches(dev)) {
+            if l.a.dev == dev {
+                out.push((l.a.port, l.b.dev, l.b.port));
+            } else {
+                out.push((l.b.port, l.a.dev, l.a.port));
+            }
+        }
+        out
+    }
+
+    pub fn find_ip_owner(&self, ip: Ipv4Addr) -> Option<(DevId, String)> {
+        for d in self.devices.values() {
+            if d.gateway == Some(ip) {
+                // шлюз ПК не является локальным адресом
+            }
+            for (iface, net) in d.l3_ifaces() {
+                if net.addr == ip {
+                    return Some((d.id, iface));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn stats(&self) -> (usize, usize) {
+        (self.devices.len(), self.links.len())
+    }
+
+    pub fn find_device_by_name(&self, name: &str) -> Option<&Device> {
+        self.devices.values().find(|d| d.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn find_device_by_name_id(&self, name: &str) -> Option<DevId> {
+        self.devices
+            .values()
+            .find(|d| d.name.eq_ignore_ascii_case(name))
+            .map(|d| d.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn net_parse_and_contains() {
+        let n = Ipv4Net::parse("192.168.10.5/24").unwrap();
+        assert_eq!(n.addr, Ipv4Addr::new(192, 168, 10, 5));
+        assert_eq!(n.network(), Ipv4Addr::new(192, 168, 10, 0));
+        assert!(n.contains(Ipv4Addr::new(192, 168, 10, 200)));
+        assert!(!n.contains(Ipv4Addr::new(192, 168, 11, 1)));
+        assert_eq!(mask_to_prefix(Ipv4Addr::new(255, 255, 255, 0)), Some(24));
+        assert_eq!(mask_to_prefix(Ipv4Addr::new(255, 255, 0, 255)), None);
+    }
+
+    #[test]
+    fn vlan_list() {
+        assert_eq!(parse_vlan_list("10,20,30-32"), vec![10, 20, 30, 31, 32]);
+        assert_eq!(vlan_list_str(&[10, 20, 30]), "10,20,30");
+    }
+
+    #[test]
+    fn topology_connect() {
+        let mut t = Topology::empty();
+        let r = t.add_device(DevKind::Esr10, (0.0, 0.0));
+        let s = t.add_device(DevKind::Mes2408, (100.0, 0.0));
+        let id = t
+            .connect(
+                Endpoint { dev: r, port: 0 },
+                Endpoint { dev: s, port: 0 },
+                CableType::Straight,
+            )
+            .unwrap();
+        assert_eq!(t.stats(), (2, 1));
+        assert_eq!(t.links.len(), 1);
+        t.disconnect(id);
+        assert_eq!(t.stats(), (2, 0));
+    }
+
+    #[test]
+    fn iface_normalization() {
+        assert_eq!(normalize_ifname("GigabitEthernet 1/0/1"), "gi1/0/1");
+        assert_eq!(normalize_ifname("Vlan 10"), "vlan10");
+        assert_eq!(normalize_ifname("Tunnel 3"), "tunnel3");
+    }
+}
