@@ -139,6 +139,7 @@ pub struct App {
     pub undo_stack: Vec<String>,
     pub redo_stack: Vec<String>,
     pub last_snapshot: String,
+    pub last_track: f32,
     pub restoring: bool,
     pub simulation: bool,
     pub sim_paused: bool,
@@ -236,6 +237,7 @@ impl App {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             last_snapshot: String::new(),
+            last_track: 0.0,
             restoring: false,
             simulation: false,
             sim_paused: false,
@@ -343,6 +345,11 @@ impl App {
 
     /// Следит за изменениями топологии и складывает предыдущие состояния.
     fn track_history(&mut self) {
+        // Сериализация всей топологии — дорогая операция: не чаще 5 раз в секунду.
+        if self.time - self.last_track < 0.2 {
+            return;
+        }
+        self.last_track = self.time;
         let now = format::save(&self.topo);
         if now == self.last_snapshot {
             self.restoring = false;

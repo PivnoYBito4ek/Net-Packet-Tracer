@@ -292,13 +292,22 @@ fn decode_loop(
                     let ow = ((width as f32 * scale) as usize).max(2);
                     let oh = ((height as f32 * scale) as usize).max(2);
                     let mut out = vec![0u8; ow * oh * 4];
+                    let step_y = height as f32 / oh as f32;
+                    let step_x = width as f32 / ow as f32;
                     for y in 0..oh {
-                        let sy = (y * height / oh).min(height - 1);
+                        let sy = ((y as f32 * step_y) as usize).min(height - 1);
+                        let src_row = sy * width * 4;
+                        let dst_row = y * ow * 4;
+                        let mut sxf = 0.0f32;
                         for x in 0..ow {
-                            let sx = (x * width / ow).min(width - 1);
-                            let si = (sy * width + sx) * 4;
-                            let di = (y * ow + x) * 4;
-                            out[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+                            let sx = (sxf as usize).min(width - 1);
+                            let si = src_row + sx * 4;
+                            let di = dst_row + x * 4;
+                            out[di] = rgba[si];
+                            out[di + 1] = rgba[si + 1];
+                            out[di + 2] = rgba[si + 2];
+                            out[di + 3] = rgba[si + 3];
+                            sxf += step_x;
                         }
                     }
                     if tx.try_send(Frame { w: ow, h: oh, rgba: out }).is_ok() {

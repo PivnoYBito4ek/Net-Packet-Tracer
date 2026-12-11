@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Net Packet Tracer
+Name[ru]=Net Packet Tracer
+GenericName=Network Simulator
+GenericName[ru]=Симулятор сетей
+Comment=Симулятор сетей с оборудованием NTS
+Exec=nts %F
+Icon=nts
+Terminal=false
+Categories=Network;Utility;
+MimeType=application/x-nts-topology;
+StartupNotify=true

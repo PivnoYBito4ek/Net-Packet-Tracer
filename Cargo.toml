@@ -24,6 +24,8 @@ rfd = { version = "0.15", default-features = false, features = ["gtk3"] }
 
 [profile.release]
 opt-level = 3
+incremental = false
+debug = false
 lto = "thin"
 codegen-units = 1
 strip = true
