@@ -56,3 +56,62 @@ jobs:
           path: |
             nts-linux-x64.tar.gz
             nts_*.deb
+
+  fedora:
+    runs-on: ubuntu-latest
+    container: fedora:41
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies (Fedora)
+        run: |
+          set -euo pipefail
+          dnf install -y cargo rust gtk3-devel glib2-devel cairo-devel pango-devel atk-devel gdk-pixbuf2-devel libxkbcommon-devel mesa-libGL-devel mesa-libEGL-devel wayland-devel libxcursor-devel libXrandr-devel libXi-devel pkgconf-pkg-config gcc tar gzip rpm-build
+      - name: Build (Fedora)
+        run: cargo build --release --locked
+      - name: Test (Fedora)
+        run: cargo test --release --locked
+      - name: Build RPM
+        run: |
+          set -euo pipefail
+          git archive --prefix=Net-Packet-Tracer-1.2.0/ -o /tmp/Net-Packet-Tracer-1.2.0.tar.gz HEAD
+          mkdir -p "$HOME/rpmbuild/SOURCES" "$HOME/rpmbuild/SPECS" "$HOME/rpmbuild/BUILD" "$HOME/rpmbuild/RPMS"
+          cp /tmp/Net-Packet-Tracer-1.2.0.tar.gz "$HOME/rpmbuild/SOURCES/"
+          cp packaging/nts.spec "$HOME/rpmbuild/SPECS/"
+          rpmbuild -bb "$HOME/rpmbuild/SPECS/nts.spec" --define "_topdir $HOME/rpmbuild"
+          find "$HOME/rpmbuild/RPMS" -name '*.rpm' -print
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NTS-fedora-rpm
+          path: |
+            ~/rpmbuild/RPMS/**/*.rpm
+
+  arch:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies (Arch pacman)
+        run: |
+          set -euo pipefail
+          pacman -Syu --noconfirm --needed cargo gtk3 libgl mesa libxkbcommon wayland pkgconf git
+      - name: Build (Arch)
+        run: cargo build --release --locked
+      - name: Test (Arch)
+        run: cargo test --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NTS-arch-x64
+          path: target/release/NTS
+
+  nix:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - name: Build with Nix flake
+        run: nix build .#default --print-build-logs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NTS-nixos-x64
+          path: result/bin/NTS
