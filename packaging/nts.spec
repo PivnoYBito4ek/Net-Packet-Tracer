@@ -15,7 +15,7 @@ BuildRequires:  libxkbcommon-devel
 BuildRequires:  mesa-libGL-devel
 BuildRequires:  mesa-libEGL-devel
 BuildRequires:  wayland-devel
-BuildRequires:  libxcursor-devel
+BuildRequires:  libXcursor-devel
 BuildRequires:  libXrandr-devel
 BuildRequires:  libXi-devel
 
