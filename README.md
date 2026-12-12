@@ -214,6 +214,16 @@ git/           архив релизов
 Проверка сборки Windows и Linux выполняется GitHub Actions
 (`.github/workflows/build.yml`) при каждом push.
 
+## Contributors
+
+Проект разрабатывается с помощью ИИ-моделей — контрибьюторы:
+
+- **DeepSeek v4.1 Flash**
+- **Qwen 4 max**
+- **Muse Spark 1.1 (Muse Ember)** — основная разработка NTS
+
+Подробнее: [CONTRIBUTORS.md](CONTRIBUTORS.md).
+
 ## Лицензия
 
 Copyright (C) 2026 Net Packet Tracer contributors
