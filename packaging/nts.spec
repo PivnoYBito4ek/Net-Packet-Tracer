@@ -1,5 +1,5 @@
 Name:           nts
-Version:        1.3.1
+Version:        1.4.3
 Release:        1%{?dist}
 Summary:        Net Packet Tracer (NTS) — симулятор сетей с открытым кодом
 
@@ -49,6 +49,18 @@ install -Dm0644 assets/icon.png %{buildroot}%{_datadir}/icons/hicolor/512x512/ap
 %{_datadir}/icons/hicolor/512x512/apps/nts.png
 
 %changelog
+* Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.4.3-1
+- Ping в симуляции ходит туда-обратно (Echo Request/Reply); CLI ping серией round-trip
+
+* Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.4.2-1
+- Simple PDU, серии ping в CLI, ARP-прелюдия, Capture/Forward, вкладки OSI/Inbound/Outbound
+
+* Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.4.1-1
+- Поочередная отправка пакетов в симуляции и автооткрытие панели симуляции
+
+* Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.4.0-1
+- Режим симуляции: захват пакетов по хопам, фильтры протоколов, Packet Info
+
 * Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.3.1-1
 - Исправлены подписи в выборе интерфейсов; ручная постановка устройств кликом
 

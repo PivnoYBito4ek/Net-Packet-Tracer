@@ -215,6 +215,16 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     let msg = format!("Размещено: {} ({})", d.name, d.model());
                     app.log_line(msg);
                 }
+            } else if app.simulation
+                && app
+                    .anim_env
+                    .map(|(ep, _)| ep.distance(pos) <= 20.0)
+                    .unwrap_or(false)
+            {
+                let hop = app.anim_env.map(|(_, h)| h).unwrap_or(0);
+                let path = app.anim.as_ref().map(|a| a.path.clone()).unwrap_or_default();
+                let ri = app.pdu_records.len().saturating_sub(1);
+                app.open_packet_info(ri, hop, &path);
             } else {
             match app.tool {
                 Tool::Select => {
@@ -231,6 +241,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     }
                 }
                 Tool::Connect => handle_connect_click(app, pos),
+                Tool::SimplePdu => handle_simple_pdu_click(app, pos),
                 Tool::Delete => {
                     if let Some(id) = hovered_dev {
                         app.select(Some(id));
@@ -912,7 +923,7 @@ fn draw_grid(painter: &egui::Painter, rect: Rect, app: &App) {    let step = app
     }
 }
 
-fn draw_anim(app: &App, painter: &egui::Painter, rect: Rect) {
+fn draw_anim(app: &mut App, painter: &egui::Painter, rect: Rect) {
     let Some(anim) = &app.anim else { return };
     if anim.path.len() < 2 {
         return;
@@ -930,11 +941,18 @@ fn draw_anim(app: &App, painter: &egui::Painter, rect: Rect) {
     let a = w2s(app, rect, da.pos);
     let b = w2s(app, rect, db.pos);
     let p = a.lerp(b, frac);
-    let color = if anim.success { theme::ok() } else { theme::err() };
+    let color = if anim.label.starts_with("ARP") {
+        Color32::from_rgb(168, 85, 247)
+    } else if anim.success {
+        theme::ok()
+    } else {
+        theme::err()
+    };
     painter.circle_filled(p, 9.0, color.gamma_multiply(0.28));
     painter.circle_filled(p, 5.0, color);
     // конверт
     let env = Rect::from_center_size(p + Vec2::new(0.0, -16.0), Vec2::new(20.0, 13.0));
+    app.anim_env = Some((env.center(), seg + 1));
     painter.rect_filled(env, egui::CornerRadius::same(2), Color32::from_rgb(250, 245, 230));
     painter.rect_stroke(
         env,
@@ -950,6 +968,23 @@ fn draw_anim(app: &App, painter: &egui::Painter, rect: Rect) {
         [env.right_top(), env.center_bottom() - Vec2::new(0.0, 3.0)],
         Stroke::new(0.8, Color32::from_rgb(150, 150, 150)),
     );
+    // Красный крестик: пакет отброшен на принимающем устройстве этого хопа.
+    if !anim.success
+        && anim
+            .fail_hop
+            .map(|fh| seg + 1 >= fh)
+            .unwrap_or(false)
+    {
+        let inset = 3.0;
+        painter.line_segment(
+            [env.left_top() + Vec2::new(inset, inset), env.right_bottom() - Vec2::new(inset, inset)],
+            Stroke::new(2.2, theme::err()),
+        );
+        painter.line_segment(
+            [env.right_top() + Vec2::new(-inset, inset), env.left_bottom() + Vec2::new(inset, -inset)],
+            Stroke::new(2.2, theme::err()),
+        );
+    }
     painter.text(
         p + Vec2::new(0.0, 16.0),
         Align2::CENTER_TOP,
@@ -957,6 +992,37 @@ fn draw_anim(app: &App, painter: &egui::Painter, rect: Rect) {
         FontId::proportional(11.0),
         color,
     );
+}
+
+fn handle_simple_pdu_click(app: &mut App, pos: Pos2) {
+    let Some(dev_id) = hit_device(app, pos) else {
+        app.simple_src = None;
+        return;
+    };
+    match app.simple_src.take() {
+        None => {
+            app.simple_src = Some(dev_id);
+            app.select(Some(dev_id));
+            app.status = "Simple PDU: теперь кликните устройство-получатель".to_string();
+        }
+        Some(src) => {
+            if src == dev_id {
+                app.status = "Simple PDU отменён (получатель совпадает с отправителем)".to_string();
+                return;
+            }
+            let dst_ip = app.topo.device(dev_id).and_then(|d| {
+                d.ports
+                    .iter()
+                    .find_map(|p| p.ip)
+                    .map(|n| n.addr)
+                    .or_else(|| d.vlans.values().find_map(|v| v.ip).map(|n| n.addr))
+            });
+            match dst_ip {
+                Some(ip) => app.run_ping(src, ip),
+                None => app.log_line("У устройства-получателя нет IP-адреса".to_string()),
+            }
+        }
+    }
 }
 
 fn handle_connect_click(app: &mut App, pos: Pos2) {

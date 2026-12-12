@@ -219,6 +219,7 @@ pub struct CliSession {
     pub history: Vec<String>,
     pub hist_pos: usize,
     pub scroll_end: bool,
+    pub queued_sim_ping: Option<(Ipv4Addr, u32)>,
 }
 
 impl CliSession {
@@ -235,6 +236,7 @@ impl CliSession {
             history: Vec::new(),
             hist_pos: 0,
             scroll_end: true,
+            queued_sim_ping: None,
         };
         if let Some(d) = topo.device(dev) {
             s.push(
@@ -2001,12 +2003,23 @@ impl CliSession {
             .position(|s| s.eq_ignore_ascii_case("source"))
             .and_then(|i| args.get(i + 1))
             .map(|s| normalize_ifname(s));
+        // Как в Packet Tracer: на оконечных устройствах серия из 4 ping,
+        // на сетевых устройствах (IOS) — из 5; repeat N перекрывает.
+        let default_repeat = if topo
+            .device(self.dev)
+            .map(|d| d.kind.category() == Category::EndDevices)
+            .unwrap_or(false)
+        {
+            4
+        } else {
+            5
+        };
         let repeat = args
             .iter()
             .position(|s| s.eq_ignore_ascii_case("repeat"))
             .and_then(|i| args.get(i + 1))
             .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(4)
+            .unwrap_or(default_repeat)
             .clamp(1, 20);
 
         self.info(format!("Отправка {repeat} ICMP-пакетов по 32 байта на {ip}:"));

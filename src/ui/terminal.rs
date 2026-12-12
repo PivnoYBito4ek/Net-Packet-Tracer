@@ -178,6 +178,43 @@ pub fn cli_view_for(app: &mut App, ui: &mut Ui, dev: DevId) {
                 session.input.clear();
             } else if line.is_empty() {
                 session.push(LineKind::Command, prompt.clone());
+            } else if app.simulation && line.to_ascii_lowercase().starts_with("ping") {
+                // В режиме симуляции ping из Command Prompt идёт серией round-trip
+                // пакетов (туда-обратно), по одному через очередь симуляции.
+                let tokens: Vec<&str> = line.split_whitespace().collect();
+                let ip = tokens.iter().find_map(|w| w.parse::<std::net::Ipv4Addr>().ok());
+                session.push(LineKind::Command, format!("{prompt} {}", session.input));
+                match ip {
+                    Some(ip) => {
+                        let dev = session.dev;
+                        let count = tokens
+                            .iter()
+                            .position(|w| w.eq_ignore_ascii_case("repeat"))
+                            .and_then(|i| tokens.get(i + 1))
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .unwrap_or_else(|| {
+                                if app
+                                    .topo
+                                    .device(dev)
+                                    .map(|d| d.kind.category() == crate::model::Category::EndDevices)
+                                    .unwrap_or(false)
+                                {
+                                    4
+                                } else {
+                                    5
+                                }
+                            })
+                            .clamp(1, 20);
+                        session.push(
+                            LineKind::Normal,
+                            format!("Отправка {count} ICMP-пакетов (туда-обратно) на {ip}..."),
+                        );
+                        session.queued_sim_ping = Some((ip, count));
+                    }
+                    None => session.push(LineKind::Error, "% Синтаксис: ping <ip-адрес>"),
+                }
+                session.input.clear();
+                app.dirty = true;
             } else {
                 session.execute(&mut app.topo, &line);
                 app.dirty = true;

@@ -1427,6 +1427,8 @@ pub struct Device {
     pub wireless: WirelessCfg,
     /// NAT/PAT трансляция адресов.
     pub nat: NatCfg,
+    /// ARP-таблица (runtime, не сохраняется в .ept): IP -> MAC.
+    pub arp: Vec<(Ipv4Addr, String)>,
     /// IoT-регистрация устройства (для IoT-устройств и шлюзов).
     pub iot: IotCfg,
     /// Пользовательская программа устройства (мини-язык, как в PT).
@@ -1499,6 +1501,7 @@ impl Device {
             server: ServerCfg::default(),
             wireless: WirelessCfg::default(),
             nat: NatCfg::default(),
+            arp: Vec::new(),
             iot: IotCfg::default(),
             program: String::new(),
         };

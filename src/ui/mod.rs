@@ -20,13 +20,14 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "NTS — NetTopologySimulator";
-pub const APP_VERSION: &str = "1.3.1";
+pub const APP_VERSION: &str = "1.4.3";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
     Select,
     Connect,
     Delete,
+    SimplePdu,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -36,6 +37,7 @@ pub enum BottomTab {
     Program,
     Log,
     Pdu,
+    Simulation,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -71,10 +73,454 @@ pub struct PduRecord {
     pub success: bool,
     pub rtt_ms: u32,
     pub encrypted: bool,
+    pub tunnel: bool,
+    pub nat: Vec<String>,
+    pub fail_hop: Option<usize>,
+    pub fail_reason: String,
     pub hops: Vec<String>,
 }
 
+pub fn sim_protocol_list() -> Vec<(String, bool)> {
+    [
+        "Ethernet", "IPv4", "ICMP", "ARP", "802.1Q (VLAN)", "NAT (PAT)", "GRE",
+        "ESP (IPsec)", "OSPF", "RIP", "DHCP", "DNS", "HTTP", "LLDP", "SNMP", "STP", "CDP", "DTP",
+    ]
+    .iter()
+    .map(|s| ((*s).to_string(), false))
+    .collect()
+}
+
+fn pseudo_checksum(seed: u32) -> String {
+    format!("0x{:04X}", (seed ^ 0x5a5a) & 0xffff)
+}
+
+fn pseudo_hex(seed: u32, bytes: usize) -> String {
+    let mut s = String::new();
+    let mut x = seed | 1;
+    for _ in 0..bytes {
+        x = x.wrapping_mul(1103515245).wrapping_add(12345);
+        s.push_str(&format!("{:02X} ", (x >> 16) & 0xff));
+    }
+    s.trim().to_string()
+}
+
+fn build_packet_info(app: &App, rec: &PduRecord, hop: usize, path: &[DevId]) -> PacketInfoData {
+    let dev_id = path.get(hop).copied().unwrap_or(0);
+    let dev = app.topo.device(dev_id);
+    let dev_name = dev.map(|d| d.name.clone()).unwrap_or_else(|| "?".to_string());
+    let is_call = rec.text.starts_with("CALL");
+    let orig_src = rec.src.unwrap_or(Ipv4Addr::UNSPECIFIED);
+    let orig_dst = rec.dst.unwrap_or(Ipv4Addr::UNSPECIFIED);
+    // Обратное плечо round-trip: адреса меняются местами (Echo Reply).
+    let has_repeat = path.len() >= 3
+        && path.iter().any(|id| path.iter().filter(|x| **x == *id).count() > 1);
+    let dst_idx = if has_repeat {
+        path.len() / 2
+    } else {
+        path.len().saturating_sub(1)
+    };
+    let return_leg = has_repeat && hop > dst_idx;
+    let (src_ip, dst_ip) = if return_leg {
+        (orig_dst, orig_src)
+    } else {
+        (orig_src, orig_dst)
+    };
+    let seq = (hop + 1) as u16;
+
+    let port_between = |a: DevId, b: DevId| -> Option<(usize, usize)> {
+        let link = app
+            .topo
+            .links
+            .iter()
+            .find(|l| (l.a.dev == a && l.b.dev == b) || (l.a.dev == b && l.b.dev == a))?;
+        if link.a.dev == a {
+            Some((link.a.port, link.b.port))
+        } else {
+            Some((link.b.port, link.a.port))
+        }
+    };
+    let mac_of = |dev_id: DevId, port: usize| -> String {
+        app.topo
+            .device(dev_id)
+            .and_then(|d| d.ports.get(port))
+            .map(|p| p.mac.clone())
+            .unwrap_or_else(|| "—".to_string())
+    };
+    let in_port = if hop > 0 {
+        path.get(hop - 1).and_then(|prev| port_between(*prev, dev_id)).map(|(_, p)| p)
+    } else {
+        None
+    };
+    let out_port = path
+        .get(hop + 1)
+        .and_then(|next| port_between(dev_id, *next))
+        .map(|(p, _)| p);
+    let src_mac = match (path.first(), in_port) {
+        (Some(first), Some(ip)) if hop == 0 => mac_of(*first, ip),
+        (_, Some(ip)) => mac_of(dev_id, ip),
+        (Some(first), None) => mac_of(*first, 0),
+        _ => "—".to_string(),
+    };
+    let dst_mac = match (path.last(), out_port) {
+        (Some(last), Some(op)) if hop + 1 >= path.len() => mac_of(*last, op),
+        (_, Some(op)) => mac_of(dev_id, op),
+        (Some(last), None) => mac_of(*last, 0),
+        _ => "—".to_string(),
+    };
+
+    let mut layers: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    layers.push((
+        "Ethernet II".to_string(),
+        vec![
+            ("PREAMBLE".into(), "10101010 10101010 ... 10101011 (7 байт)".into()),
+            ("SFD".into(), "10101011".into()),
+            ("DEST ADDR".into(), dst_mac.clone()),
+            ("SRC ADDR".into(), src_mac.clone()),
+            ("TYPE".into(), "0x0800 (IPv4)".into()),
+            ("DATA".into(), "переменная длина".into()),
+            ("FCS".into(), pseudo_checksum(u32::from(dst_ip) ^ seq as u32)),
+        ],
+    ));
+
+    // 802.1Q, если входной или выходной порт устройства — trunk/access с VLAN
+    let mut vid: Option<u16> = None;
+    if let Some(d) = dev {
+        for idx in [in_port, out_port].into_iter().flatten() {
+            if let Some(port) = d.ports.get(idx) {
+                match port.mode {
+                    PortMode::Trunk { native, .. } => vid = Some(native),
+                    PortMode::Access(v) if v != 1 => vid = Some(v),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if let Some(v) = vid {
+        layers.push((
+            "802.1Q (VLAN)".to_string(),
+            vec![
+                ("TPID".into(), "0x8100".into()),
+                ("PCP".into(), "0".into()),
+                ("DEI".into(), "0".into()),
+                ("VID".into(), v.to_string()),
+            ],
+        ));
+    }
+
+    // IPsec: внешний IP + ESP; расшифровка — на устройстве с crypto map
+    let ipsec_dev = path.iter().find_map(|id| {
+        let d = app.topo.device(*id)?;
+        let m = d.ipsec.maps.iter().find(|m| m.enabled)?;
+        Some((d.clone(), m.clone()))
+    });
+    let decrypted_here = dev
+        .map(|d| d.ipsec.maps.iter().any(|m| m.enabled))
+        .unwrap_or(false);
+    if rec.encrypted {
+        if let Some((peer_dev, map)) = &ipsec_dev {
+            let outer_src = peer_dev
+                .l3_ifaces()
+                .first()
+                .map(|(_, n)| n.addr)
+                .unwrap_or(src_ip);
+            layers.push((
+                "IPv4 (внешний, IPsec-туннель)".to_string(),
+                vec![
+                    ("VER".into(), "4".into()),
+                    ("IHL".into(), "5".into()),
+                    ("TTL".into(), (255usize.saturating_sub(hop)).to_string()),
+                    ("PROTOCOL".into(), "50 (ESP)".into()),
+                    ("SRC IP".into(), outer_src.to_string()),
+                    ("DST IP".into(), map.peer.to_string()),
+                    ("HEADER CHECKSUM".into(), pseudo_checksum(u32::from(outer_src))),
+                ],
+            ));
+            let seed = u32::from(dst_ip) ^ (seq as u32) << 8;
+            layers.push((
+                "ESP (IPsec)".to_string(),
+                vec![
+                    ("SPI".into(), format!("0x{:08X}", seed)),
+                    ("SEQ NUMBER".into(), seq.to_string()),
+                    ("Криптография".into(), format!("{} · peer {}", map.transform, map.peer)),
+                    ("Ключ (PSK)".into(), "*****".into()),
+                    ("DATA (зашифрованная полезная нагрузка)".into(), pseudo_hex(seed, 24)),
+                    ("ICV".into(), pseudo_checksum(seed ^ 0xE59)),
+                ],
+            ));
+        }
+    }
+
+    // GRE
+    if rec.tunnel {
+        if let Some(d) = dev {
+            if let Some(tun) = d.tunnels.iter().find(|t| t.enabled) {
+                layers.push((
+                    "GRE".to_string(),
+                    vec![
+                        ("SOURCE".into(), tun.source.map(|i| i.to_string()).unwrap_or_else(|| "—".into())),
+                        ("DESTINATION".into(), tun.dest.map(|i| i.to_string()).unwrap_or_else(|| "—".into())),
+                        ("PROTOCOL TYPE".into(), "0x0800 (IPv4 внутри)".into()),
+                        ("Флаги".into(), if tun.keepalive { "keepalive" } else { "—" }.into()),
+                    ],
+                ));
+            }
+        }
+    }
+
+    // NAT
+    if !rec.nat.is_empty() && dev.map(|d| d.nat.enabled).unwrap_or(false) {
+        let mut fields = Vec::new();
+        for (i, line) in rec.nat.iter().enumerate() {
+            fields.push((format!("Трансляция {}", i + 1), line.clone()));
+        }
+        layers.push(("NAT (PAT)".to_string(), fields));
+    }
+
+    if rec.text.starts_with("ARP") {
+        let is_reply = rec.text.starts_with("ARP Reply");
+        layers.push((
+            "ARP".to_string(),
+            vec![
+                ("HW TYPE".into(), "1 (Ethernet)".into()),
+                ("PROTOCOL TYPE".into(), "0x0800 (IPv4)".into()),
+                ("OP".into(), if is_reply { "2 (ARP Reply)".into() } else { "1 (ARP Request)".into() }),
+                ("SHA (Sender MAC)".into(), src_mac.clone()),
+                ("SPA (Sender IP)".into(), src_ip.to_string()),
+                (
+                    "THA (Target MAC)".into(),
+                    if is_reply { dst_mac.clone() } else { "FF:FF:FF:FF:FF:FF (broadcast)".into() },
+                ),
+                ("TPA (Target IP)".into(), dst_ip.to_string()),
+            ],
+        ));
+    }
+    let inner_encrypted = rec.encrypted && !decrypted_here;
+    if !inner_encrypted && !rec.text.starts_with("ARP") {
+        let proto = if is_call { "17 (UDP)" } else { "1 (ICMP)" };
+        layers.push((
+            "IPv4".to_string(),
+            vec![
+                ("VER".into(), "4".into()),
+                ("IHL".into(), "5".into()),
+                ("TOTAL LENGTH".into(), if is_call { "64".into() } else { "52".into() }),
+                ("TTL".into(), (255usize.saturating_sub(hop)).to_string()),
+                ("PROTOCOL".into(), proto.into()),
+                ("SRC IP".into(), src_ip.to_string()),
+                ("DST IP".into(), dst_ip.to_string()),
+                ("HEADER CHECKSUM".into(), pseudo_checksum(u32::from(src_ip) ^ u32::from(dst_ip))),
+                ("FLAGS".into(), "0x0000".into()),
+                ("FRAGMENT OFFSET".into(), "0x0000".into()),
+            ],
+        ));
+        if is_call {
+            layers.push((
+                "UDP".to_string(),
+                vec![
+                    ("SRC PORT".into(), "5060".into()),
+                    ("DST PORT".into(), "5060 (SIP) / 16384 (RTP)".into()),
+                    ("LENGTH".into(), "28".into()),
+                    ("CHECKSUM".into(), pseudo_checksum(seq as u32)),
+                ],
+            ));
+            layers.push((
+                "SIP / RTP".to_string(),
+                vec![
+                    ("Метод".into(), "INVITE (SIP) / RTP media".into()),
+                    ("Seq".into(), seq.to_string()),
+                    ("SSRC".into(), format!("0x{:08X}", 0x4e545300u32 ^ seq as u32)),
+                ],
+            ));
+        } else {
+            layers.push((
+                "ICMP".to_string(),
+                vec![
+                    (
+                        "TYPE".into(),
+                        if return_leg {
+                            "0 (Echo Reply)".into()
+                        } else {
+                            "8 (Echo Request)".into()
+                        },
+                    ),
+                    ("CODE".into(), "0".into()),
+                    ("CHECKSUM".into(), pseudo_checksum((seq as u32) << 16 ^ 0x0800)),
+                    ("IDENTIFIER".into(), "0x4E54".into()),
+                    ("SEQUENCE NUMBER".into(), seq.to_string()),
+                    ("DATA".into(), "NTS-PDU-PACKET".into()),
+                ],
+            ));
+        }
+    }
+
+    let mut notes: Vec<String> = Vec::new();
+    if rec.encrypted {
+        notes.push(if decrypted_here {
+            "IPsec: на этом устройстве ESP расшифрован (crypto map применён), далее — внутренний IP/ICMP."
+                .to_string()
+        } else {
+            "IPsec: пакет идёт в зашифрованном виде ESP — полезная нагрузка показана как есть в канале."
+                .to_string()
+        });
+    }
+    if rec.tunnel {
+        notes.push("GRE: внутренний пакет инкапсулирован во внешний IPv4.".to_string());
+    }
+    if !rec.nat.is_empty() && dev.map(|d| d.nat.enabled).unwrap_or(false) {
+        notes.push("NAT PAT: адрес отправителя заменён внешним IP маршрутизатора с портом.".to_string());
+    }
+
+    // OSI / Inbound / Outbound детали
+    let fail_here = rec.fail_hop == Some(hop);
+    let in_name = in_port
+        .and_then(|i| dev.and_then(|d| d.ports.get(i)))
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| "— (источник)".to_string());
+    let out_name = out_port
+        .and_then(|i| dev.and_then(|d| d.ports.get(i)))
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| "— (получатель)".to_string());
+    let ttl_in = 255usize.saturating_sub(hop);
+    let ttl_out = if hop == 0 { 255 } else { ttl_in.saturating_sub(1) };
+    let next_name = path
+        .get(hop + 1)
+        .and_then(|id| app.topo.device(*id))
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| "—".to_string());
+    let media_ru = out_port
+        .and_then(|i| dev.and_then(|d| d.ports.get(i)))
+        .map(|p| match p.media {
+            PortMedia::Copper => "медь (UTP)",
+            PortMedia::Fiber => "оптика",
+            PortMedia::Wireless => "Wi-Fi",
+        })
+        .unwrap_or("—");
+    let drop_suffix = if fail_here {
+        format!(" · ОТБРОШЕНО: {}", rec.fail_reason)
+    } else {
+        String::new()
+    };
+    let l3_text = format!("{src_ip} -> {dst_ip}, TTL {ttl_in}{drop_suffix}");
+    let osi = vec![
+        (
+            "Layer 7 · Application".to_string(),
+            if is_call {
+                "SIP INVITE / RTP media".to_string()
+            } else if rec.text.starts_with("ARP") {
+                "—".to_string()
+            } else {
+                "ICMP Echo Request (данные NTS-PDU-PACKET)".to_string()
+            },
+        ),
+        ("Layer 6 · Presentation".to_string(), "—".to_string()),
+        ("Layer 5 · Session".to_string(), "—".to_string()),
+        (
+            "Layer 4 · Transport".to_string(),
+            if is_call {
+                "UDP: 5060 (SIP) / 16384 (RTP)".to_string()
+            } else {
+                "— (ICMP без портов)".to_string()
+            },
+        ),
+        ("Layer 3 · Network".to_string(), l3_text),
+        (
+            "Layer 2 · Data Link".to_string(),
+            format!("Ethernet {src_mac} -> {dst_mac}{}", if let Some(v) = vid { format!(" · 802.1Q VID {v}") } else { String::new() }),
+        ),
+        (
+            "Layer 1 · Physical".to_string(),
+            format!("{media_ru} · Preamble/SFD · исходящий порт {out_name}"),
+        ),
+    ];
+    let inbound = vec![
+        ("Входящий порт".into(), in_name.clone()),
+        ("SRC MAC".into(), src_mac.clone()),
+        ("DST MAC".into(), dst_mac.clone()),
+        ("TTL (входящий)".into(), ttl_in.to_string()),
+        ("SRC IP".into(), src_ip.to_string()),
+        ("DST IP".into(), dst_ip.to_string()),
+        (
+            "Действие устройства".into(),
+            if fail_here {
+                format!("ОТБРОШЕН: {}", rec.fail_reason)
+            } else if hop + 1 >= path.len() {
+                "Доставлено получателю (decapsulation)".into()
+            } else {
+                "Переслано дальше (decapsulation -> маршрутизация -> encapsulation)".into()
+            },
+        ),
+    ];
+    let mut outbound = vec![
+        ("Исходящий порт".into(), out_name.clone()),
+        ("SRC MAC".into(), src_mac.clone()),
+        ("DST MAC".into(), dst_mac.clone()),
+        ("TTL (исходящий)".into(), ttl_out.to_string()),
+        ("Следующее устройство".into(), next_name.clone()),
+    ];
+    if rec.encrypted {
+        outbound.push((
+            "ESP (IPsec)".into(),
+            if decrypted_here {
+                "расшифровка ESP на этом устройстве".into()
+            } else {
+                "пакет уходит зашифрованным (ESP)".into()
+            },
+        ));
+    }
+    if rec.tunnel {
+        outbound.push(("GRE".into(), "инкапсуляция во внешний IPv4".into()));
+    }
+    if !rec.nat.is_empty() && dev.map(|d| d.nat.enabled).unwrap_or(false) {
+        outbound.push(("NAT PAT".into(), rec.nat.join("; ")));
+    }
+
+    PacketInfoData {
+        title: format!("PDU Information at Device: {dev_name}"),
+        layers,
+        osi,
+        inbound,
+        outbound,
+        note: if notes.is_empty() { None } else { Some(notes.join(" ")) },
+        fail_note: if fail_here {
+            Some(format!("Пакет отброшен на устройстве {dev_name}: {}", rec.fail_reason))
+        } else {
+            None
+        },
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum SimTask {
+    Ping(DevId, Ipv4Addr),
+    ArpRequest { from: DevId, to: DevId, ip: Ipv4Addr },
+    ArpReply { from: DevId, to: DevId, ip: Ipv4Addr },
+}
+
+#[derive(Clone)]
+pub struct PacketCapture {
+    pub time_sec: f32,
+    pub dev_id: DevId,
+    pub device: String,
+    pub layers: Vec<String>,
+    pub text: String,
+    pub rec_index: usize,
+    pub hop: usize,
+    pub path: Vec<DevId>,
+}
+
+#[derive(Clone)]
+pub struct PacketInfoData {
+    pub title: String,
+    pub layers: Vec<(String, Vec<(String, String)>)>,
+    pub osi: Vec<(String, String)>,
+    pub inbound: Vec<(String, String)>,
+    pub outbound: Vec<(String, String)>,
+    pub note: Option<String>,
+    pub fail_note: Option<String>,
+}
+
 pub struct Anim {
+    pub fail_hop: Option<usize>,
+    pub emitted: Vec<bool>,
     pub path: Vec<DevId>,
     pub t: f32,
     pub success: bool,
@@ -105,6 +551,16 @@ pub struct App {
     pub pdu: Vec<String>,
     pub pdu_records: Vec<PduRecord>,
     pub pdu_selected: Option<usize>,
+    pub captures: Vec<PacketCapture>,
+    pub sim_filter_open: bool,
+    pub sim_filters: Vec<(String, bool)>,
+    pub packet_info: Option<PacketInfoData>,
+    pub packet_info_tab: u8,
+    pub anim_env: Option<(egui::Pos2, usize)>,
+    pub sim_queue: std::collections::VecDeque<SimTask>,
+    pub simple_src: Option<DevId>,
+    pub scenario: Option<(String, String, bool)>,
+    pub sim_next_at: f32,
     pub anim: Option<Anim>,
     pub settings: Settings,
     pub ctx_menu: Option<CtxMenu>,
@@ -208,6 +664,16 @@ impl App {
             pdu: Vec::new(),
             pdu_records: Vec::new(),
             pdu_selected: None,
+            captures: Vec::new(),
+            sim_filter_open: false,
+            sim_filters: sim_protocol_list(),
+            packet_info: None,
+            packet_info_tab: 0,
+            anim_env: None,
+            sim_queue: std::collections::VecDeque::new(),
+            simple_src: None,
+            scenario: None,
+            sim_next_at: 0.0,
             anim: None,
             settings,
             ctx_menu: None,
@@ -838,7 +1304,245 @@ impl App {
         }
     }
 
+    fn set_simulation(&mut self, on: bool) {
+        self.simulation = on;
+        if on {
+            self.bottom_tab = BottomTab::Simulation;
+            self.settings.show_bottom = true;
+            self.log_line("Режим симуляции: пакеты идут по очереди, захватываются по хопам".to_string());
+        } else {
+            self.sim_queue.clear();
+            self.log_line("Режим реального времени".to_string());
+        }
+    }
+
     fn run_ping(&mut self, src: DevId, dst: Ipv4Addr) {
+        if self.simulation {
+            self.bottom_tab = BottomTab::Simulation;
+            self.settings.show_bottom = true;
+            let mut tasks: Vec<SimTask> = Vec::new();
+            if let Some((tip, tdev)) = self.arp_needed(src, dst) {
+                tasks.push(SimTask::ArpRequest { from: src, to: tdev, ip: tip });
+                tasks.push(SimTask::ArpReply { from: tdev, to: src, ip: tip });
+            }
+            tasks.push(SimTask::Ping(src, dst));
+            let queued_before = self.sim_queue.len();
+            for task in tasks {
+                self.sim_queue.push_back(task);
+            }
+            if queued_before > 0 || self.anim.is_some() {
+                let name = self
+                    .topo
+                    .device(src)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_default();
+                self.log_line(format!(
+                    "Пакет {name} -> {dst} в очереди симуляции (всего в очереди: {})",
+                    self.sim_queue.len()
+                ));
+            } else if self.anim.is_none() {
+                self.pop_dispatch_next();
+            }
+            return;
+        }
+        self.dispatch_ping(src, dst);
+    }
+
+    fn flush_queued_cli_ping(&mut self) {
+        let Some(dev) = self.cli_dev else { return };
+        let queued = self
+            .sessions
+            .get_mut(&dev)
+            .and_then(|s| s.queued_sim_ping.take());
+        if let Some((ip, count)) = queued {
+            for _ in 0..count {
+                self.run_ping(dev, ip);
+            }
+        }
+    }
+
+    fn pop_dispatch_next(&mut self) {
+        if self.anim.is_some() {
+            return;
+        }
+        if let Some(task) = self.sim_queue.pop_front() {
+            match task {
+                SimTask::Ping(s, d) => self.dispatch_ping(s, d),
+                SimTask::ArpRequest { from, to, ip } => self.dispatch_arp_request(from, to, ip),
+                SimTask::ArpReply { from, to, ip } => self.dispatch_arp_reply(from, to, ip),
+            }
+        }
+    }
+
+    fn dev_ip_of(&self, dev: DevId) -> Option<Ipv4Addr> {
+        let d = self.topo.device(dev)?;
+        d.ports.iter().find_map(|p| p.ip).map(|n| n.addr).or_else(|| {
+            d.vlans.values().find_map(|v| v.ip).map(|n| n.addr)
+        })
+    }
+
+    fn dev_mac_of_ip(&self, dev: DevId, ip: Ipv4Addr) -> String {
+        if let Some(d) = self.topo.device(dev) {
+            if let Some(p) = d.ports.iter().find(|p| p.ip.map(|n| n.addr) == Some(ip)) {
+                return p.mac.clone();
+            }
+            if let Some(p) = d.ports.first() {
+                return p.mac.clone();
+            }
+        }
+        "—".to_string()
+    }
+
+    fn arp_target_ip(&self, src: DevId, dst: Ipv4Addr) -> Option<Ipv4Addr> {
+        let d = self.topo.device(src)?;
+        let src_ip = self.dev_ip_of(src)?;
+        let in_subnet = d
+            .l3_ifaces()
+            .into_iter()
+            .any(|(_, n)| n.contains(dst));
+        let _ = src_ip;
+        if in_subnet {
+            Some(dst)
+        } else {
+            d.gateway
+        }
+    }
+
+    fn owner_dev_of_ip(&self, ip: Ipv4Addr) -> Option<DevId> {
+        self.topo
+            .devices
+            .values()
+            .find(|d| {
+                d.ports.iter().any(|p| p.ip.map(|n| n.addr) == Some(ip))
+                    || d.vlans.values().any(|v| v.ip.map(|n| n.addr) == Some(ip))
+            })
+            .map(|d| d.id)
+    }
+
+    fn arp_needed(&self, src: DevId, dst: Ipv4Addr) -> Option<(Ipv4Addr, DevId)> {
+        let tip = self.arp_target_ip(src, dst)?;
+        let tdev = self.owner_dev_of_ip(tip)?;
+        if tdev == src {
+            return None;
+        }
+        let known = self
+            .topo
+            .device(src)
+            .map(|d| d.arp.iter().any(|(ip, _)| *ip == tip))
+            .unwrap_or(false);
+        if known {
+            return None;
+        }
+        if engine::simulate_ping(&self.topo, src, tip, None).success {
+            Some((tip, tdev))
+        } else {
+            None
+        }
+    }
+
+    fn arp_learn(&mut self, dev: DevId, ip: Ipv4Addr, mac: String) {
+        if let Some(d) = self.topo.device_mut(dev) {
+            if !d.arp.iter().any(|(i, _)| *i == ip) {
+                d.arp.push((ip, mac));
+            }
+        }
+    }
+
+    fn learn_arp_after_ping(&mut self, src: DevId, dst: Ipv4Addr) {
+        let Some(tip) = self.arp_target_ip(src, dst) else {
+            return;
+        };
+        let Some(tdev) = self.owner_dev_of_ip(tip) else {
+            return;
+        };
+        let tmac = self.dev_mac_of_ip(tdev, tip);
+        self.arp_learn(src, tip, tmac);
+        if let (Some(sip), Some(smac)) = (self.dev_ip_of(src), {
+            let ip = self.dev_ip_of(src);
+            ip.map(|i| self.dev_mac_of_ip(src, i))
+        }) {
+            self.arp_learn(tdev, sip, smac);
+        }
+    }
+
+    fn dispatch_arp_request(&mut self, from: DevId, to: DevId, ip: Ipv4Addr) {
+        let res = engine::simulate_ping(&self.topo, from, ip, None);
+        if !res.success {
+            return;
+        }
+        let src_ip = self.dev_ip_of(from).unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let text = format!("ARP Request: Who has {ip}? Tell {src_ip}");
+        self.push_pdu_record(text.clone(), Some(src_ip), Some(ip), true, 1, res.path.clone());
+        let smac = self.dev_mac_of_ip(from, src_ip);
+        self.arp_learn(to, src_ip, smac);
+        self.anim = Some(Anim {
+            fail_hop: None,
+            emitted: vec![false; res.path.len()],
+            path: res.path.clone(),
+            t: 0.0,
+            success: true,
+            label: format!("ARP -> {ip}"),
+        });
+    }
+
+    fn dispatch_arp_reply(&mut self, from: DevId, to: DevId, ip: Ipv4Addr) {
+        let dst_ip = self.dev_ip_of(to).unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let res = engine::simulate_ping(&self.topo, from, dst_ip, None);
+        if !res.success {
+            return;
+        }
+        let mac = self.dev_mac_of_ip(from, ip);
+        let text = format!("ARP Reply: {ip} is-at {mac}");
+        self.push_pdu_record(text.clone(), Some(ip), Some(dst_ip), true, 1, res.path.clone());
+        self.arp_learn(to, ip, mac);
+        self.anim = Some(Anim {
+            fail_hop: None,
+            emitted: vec![false; res.path.len()],
+            path: res.path.clone(),
+            t: 0.0,
+            success: true,
+            label: format!("ARP Reply <- {ip}"),
+        });
+    }
+
+    fn push_pdu_record(
+        &mut self,
+        text: String,
+        src: Option<Ipv4Addr>,
+        dst: Option<Ipv4Addr>,
+        success: bool,
+        rtt_ms: u32,
+        path: Vec<DevId>,
+    ) {
+        let hops: Vec<String> = path
+            .iter()
+            .filter_map(|id| self.topo.device(*id))
+            .map(|d| d.name.clone())
+            .collect();
+        self.pdu.push(text.clone());
+        self.pdu_records.push(PduRecord {
+            text,
+            src,
+            dst,
+            success,
+            rtt_ms,
+            encrypted: false,
+            tunnel: false,
+            nat: Vec::new(),
+            fail_hop: None,
+            fail_reason: String::new(),
+            hops,
+        });
+        if self.pdu_records.len() > 200 {
+            self.pdu_records.remove(0);
+        }
+        if self.pdu.len() > 200 {
+            self.pdu.remove(0);
+        }
+        self.pdu_selected = Some(self.pdu_records.len().saturating_sub(1));
+    }
+
+    fn dispatch_ping(&mut self, src: DevId, dst: Ipv4Addr) {
         let res = engine::simulate_ping(&self.topo, src, dst, None);
         let src_name = self
             .topo
@@ -866,6 +1570,10 @@ impl App {
             success: res.success,
             rtt_ms: res.rtt_ms,
             encrypted: res.encrypted,
+            tunnel: res.tunnel,
+            nat: res.nat.clone(),
+            fail_hop: if res.success { None } else { Some(res.path.len().saturating_sub(1)) },
+            fail_reason: if res.success { String::new() } else { res.message.clone() },
             hops: res
                 .hops
                 .iter()
@@ -884,12 +1592,25 @@ impl App {
         }
         self.pdu_selected = Some(self.pdu_records.len().saturating_sub(1));
         self.log_line(text);
+        self.scenario = Some((src_name.clone(), dst.to_string(), res.success));
+        // Успешный ping идёт туда-обратно: Echo Request до получателя,
+        // затем Echo Reply с поменянными IP/MAC обратно к отправителю.
+        let mut anim_path = res.path.clone();
+        if res.success && anim_path.len() >= 2 {
+            let back: Vec<DevId> = res.path.iter().rev().skip(1).copied().collect();
+            anim_path.extend(back);
+        }
         self.anim = Some(Anim {
-            path: res.path.clone(),
+            fail_hop: if res.success { None } else { Some(res.path.len().saturating_sub(1)) },
+            emitted: vec![false; anim_path.len()],
+            path: anim_path,
             t: 0.0,
             success: res.success,
             label: format!("ICMP -> {dst}"),
         });
+        if res.success {
+            self.learn_arp_after_ping(src, dst);
+        }
         if res.success {
             if let Some(session) = self.cli_dev.and_then(|d| self.sessions.get_mut(&d)) {
                 session.push(LineKind::Ok, format!("[PING] {src_name} -> {dst}: успешно"));
@@ -918,6 +1639,10 @@ impl App {
             success: res.success,
             rtt_ms: 0,
             encrypted: false,
+            tunnel: false,
+            nat: Vec::new(),
+            fail_hop: if res.success { None } else { Some(res.path.len().saturating_sub(1)) },
+            fail_reason: if res.success { String::new() } else { res.message.clone() },
             hops: res
                 .path
                 .iter()
@@ -929,6 +1654,8 @@ impl App {
         }
         self.pdu_selected = Some(self.pdu_records.len().saturating_sub(1));
         self.anim = Some(Anim {
+            fail_hop: if res.success { None } else { Some(res.path.len().saturating_sub(1)) },
+            emitted: vec![false; res.path.len()],
             path: res.path.clone(),
             t: 0.0,
             success: res.success,
@@ -976,18 +1703,368 @@ impl App {
     // Цикл отрисовки
     // -----------------------------------------------------------------------
 
+    fn protocols_of_record(&self, rec: &PduRecord, hop: usize) -> Vec<String> {
+        if rec.text.starts_with("ARP") {
+            return vec!["Ethernet".into(), "ARP".into()];
+        }
+        let mut v: Vec<String> = Vec::new();
+        if rec.text.starts_with("CALL") {
+            v.push("Ethernet".into());
+            v.push("IPv4".into());
+            v.push("UDP".into());
+            v.push("SIP/RTP".into());
+            return v;
+        }
+        v.push("Ethernet".into());
+        // 802.1Q: если хоть один порт на пути — trunk или access VLAN != 1
+        let mut tagged = false;
+        if let Some(anim) = &self.anim {
+            for id in &anim.path {
+                if let Some(d) = self.topo.device(*id) {
+                    for port in &d.ports {
+                        match port.mode {
+                            PortMode::Trunk { .. } => tagged = true,
+                            PortMode::Access(v) if v != 1 => tagged = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        let _ = hop;
+        if tagged {
+            v.push("802.1Q (VLAN)".into());
+        }
+        v.push("IPv4".into());
+        if rec.encrypted {
+            v.push("ESP (IPsec)".into());
+        }
+        if rec.tunnel {
+            v.push("GRE".into());
+        }
+        if !rec.nat.is_empty() {
+            v.push("NAT (PAT)".into());
+        }
+        v.push("ICMP".into());
+        v
+    }
+
+    fn emit_capture(&mut self, dev_id: DevId, hop: usize) {
+        let Some(rec) = self.pdu_records.last().cloned() else {
+            return;
+        };
+        let rec_index = self.pdu_records.len() - 1;
+        let device = self
+            .topo
+            .device(dev_id)
+            .map(|d| d.name.clone())
+            .unwrap_or_default();
+        let layers = self.protocols_of_record(&rec, hop);
+        let path = self
+            .anim
+            .as_ref()
+            .map(|a| a.path.clone())
+            .unwrap_or_else(|| vec![dev_id]);
+        let has_repeat = path.iter().any(|id| path.iter().filter(|x| **x == *id).count() > 1);
+        let dst_idx = if has_repeat {
+            path.len() / 2
+        } else {
+            path.len().saturating_sub(1)
+        };
+        let cap_text = if has_repeat && hop > dst_idx {
+            format!("{} · Echo Reply", rec.text)
+        } else {
+            rec.text.clone()
+        };
+        self.captures.push(PacketCapture {
+            time_sec: self.time,
+            dev_id,
+            device,
+            layers,
+            text: cap_text,
+            rec_index,
+            hop,
+            path,
+        });
+        if self.captures.len() > 300 {
+            self.captures.remove(0);
+        }
+    }
+
+    fn capture_visible(&self, cap: &PacketCapture) -> bool {
+        let checked: Vec<&str> = self
+            .sim_filters
+            .iter()
+            .filter(|(_, on)| *on)
+            .map(|(n, _)| n.as_str())
+            .collect();
+        if checked.is_empty() {
+            return true; // фильтр пуст: обычный ping работает штатно
+        }
+        cap.layers.iter().any(|l| checked.contains(&l.as_str()))
+    }
+
+    fn open_packet_info(&mut self, rec_index: usize, hop: usize, path: &[DevId]) {
+        let Some(rec) = self.pdu_records.get(rec_index).cloned() else {
+            return;
+        };
+        self.packet_info_tab = 0;
+        self.packet_info = Some(build_packet_info(self, &rec, hop, path));
+    }
+
+    fn simulation_view(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let mut sim = self.simulation;
+            if ui.checkbox(&mut sim, "Режим симуляции").changed() {
+                self.set_simulation(sim);
+            }
+            if ui.button("Отправить ping…").clicked() {
+                self.dialog = Dialog::Ping;
+            }
+            if ui.button(if self.sim_paused { "▶ Auto Capture" } else { "⏸ Пауза" }).clicked() {
+                self.sim_paused = !self.sim_paused;
+            }
+            if ui.button("Capture / Forward").clicked() {
+                self.sim_paused = true;
+                if let Some(anim) = &mut self.anim {
+                    anim.t = (anim.t.floor() + 1.0).min((anim.path.len() - 1) as f32);
+                }
+            }
+            ui.add(
+                egui::Slider::new(&mut self.settings.anim_speed, 0.2..=3.0).text("Скорость"),
+            );
+            if ui.button("Сброс").clicked() {
+                self.captures.clear();
+                self.anim = None;
+                self.sim_queue.clear();
+                ui.ctx().request_repaint();
+            }
+            ui.separator();
+            if ui.button("Edit Filter").clicked() {
+                self.sim_filter_open = true;
+            }
+            if ui.button("Show/Hide Filter").clicked() {
+                self.sim_filter_open = !self.sim_filter_open;
+            }
+            ui.label(
+                RichText::new("пустой фильтр = обычный ping без ограничений")
+                    .small()
+                    .color(theme::muted()),
+            );
+            if let Some((sname, dst, ok)) = &self.scenario {
+                ui.label(
+                    RichText::new(format!(
+                        "Scenario 0: {sname} -> {dst} — {}",
+                        if *ok { "Successful" } else { "Failed" }
+                    ))
+                    .small()
+                    .color(if *ok { theme::ok() } else { theme::err() }),
+                );
+            }
+        });
+        if self.sim_filter_open {
+            ui.horizontal_wrapped(|ui| {
+                let mut changed = false;
+                for (name, on) in self.sim_filters.iter_mut() {
+                    if ui.checkbox(on, name.as_str()).changed() {
+                        changed = true;
+                    }
+                }
+                if ui.button("Сбросить фильтр").clicked() {
+                    for (_, on) in self.sim_filters.iter_mut() {
+                        *on = false;
+                    }
+                    changed = true;
+                }
+                let _ = changed;
+            });
+            ui.separator();
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("sim_events")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("sim_event_grid")
+                    .num_columns(4)
+                    .striped(true)
+                    .spacing([14.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Время (сек)").small().color(theme::muted()));
+                        ui.label(RichText::new("Устройство").small().color(theme::muted()));
+                        ui.label(RichText::new("Протоколы").small().color(theme::muted()));
+                        ui.label(RichText::new("Событие").small().color(theme::muted()));
+                        ui.end_row();
+                        let caps: Vec<PacketCapture> = self.captures.clone();
+                        let mut open: Option<(usize, usize)> = None;
+                        for cap in &caps {
+                            if !self.capture_visible(cap) {
+                                continue;
+                            }
+                            ui.label(format!("{:.2}", cap.time_sec));
+                            ui.label(&cap.device);
+                            ui.label(cap.layers.join(" · "));
+                            if ui.selectable_label(false, &cap.text).clicked() {
+                                open = Some((cap.rec_index, cap.hop));
+                            }
+                            ui.end_row();
+                        }
+                        if let Some((ri, hop)) = open {
+                            let path = caps
+                                .iter()
+                                .find(|c| c.rec_index == ri && c.hop == hop)
+                                .map(|c| c.path.clone())
+                                .unwrap_or_default();
+                            self.open_packet_info(ri, hop, &path);
+                        }
+                    });
+                if self.captures.is_empty() {
+                    ui.label(
+                        RichText::new("Нет захваченных пакетов. Включите режим симуляции, затем отправьте ping из инспектора или кнопкой выше. Клик по конверту на канвасе открывает информацию о пакете.")
+                            .small()
+                            .color(theme::muted()),
+                    );
+                }
+            });
+    }
+
+    fn packet_info_window(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.packet_info.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new(&info.title)
+            .id(egui::Id::new("packet_info"))
+            .default_size(egui::vec2(640.0, 520.0))
+            .min_size(egui::vec2(440.0, 320.0))
+            .resizable(true)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    for (i, name) in ["OSI Model", "Inbound PDU Details", "Outbound PDU Details", "Заголовки"]
+                        .iter()
+                        .enumerate()
+                    {
+                        if ui.selectable_label(self.packet_info_tab == i as u8, *name).clicked() {
+                            self.packet_info_tab = i as u8;
+                        }
+                    }
+                });
+                if let Some(fail) = &info.fail_note {
+                    ui.label(RichText::new(fail).strong().color(theme::err()));
+                }
+                ui.separator();
+                if self.packet_info_tab == 1 || self.packet_info_tab == 2 {
+                    let fields = if self.packet_info_tab == 1 { &info.inbound } else { &info.outbound };
+                    egui::ScrollArea::vertical()
+                        .id_salt("packet_info_flat")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Grid::new("pkt_flat")
+                                .num_columns(2)
+                                .striped(true)
+                                .spacing([16.0, 3.0])
+                                .show(ui, |ui| {
+                                    for (k, v) in fields {
+                                        ui.label(RichText::new(k).monospace().size(12.0).color(theme::muted()));
+                                        ui.label(RichText::new(v).monospace().size(12.0));
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                } else if self.packet_info_tab == 0 {
+                    egui::ScrollArea::vertical()
+                        .id_salt("packet_info_osi")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for (k, v) in &info.osi {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(k).strong().size(12.0));
+                                    ui.label(RichText::new(v).size(12.0));
+                                });
+                            }
+                        });
+                } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("packet_info_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (i, (layer, fields)) in info.layers.iter().enumerate() {
+                            egui::CollapsingHeader::new(RichText::new(layer).strong())
+                                .default_open(i < 4)
+                                .show(ui, |ui| {
+                                    egui::Grid::new(("pkt_layer", i))
+                                        .num_columns(2)
+                                        .striped(true)
+                                        .spacing([16.0, 3.0])
+                                        .show(ui, |ui| {
+                                            for (k, v) in fields {
+                                                ui.label(RichText::new(k).monospace().size(12.0).color(theme::muted()));
+                                                ui.label(RichText::new(v).monospace().size(12.0));
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
+                        }
+                    });
+                }
+                ui.separator();
+                if let Some(note) = &info.note {
+                    ui.label(RichText::new(note).small().color(theme::accent()));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Закрыть").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close || !open {
+            self.packet_info = None;
+        }
+    }
+
     fn tick(&mut self, ctx: &egui::Context) {
         let dt = ctx.input(|i| i.stable_dt).min(0.08);
         self.time += dt;
+        // Захваты пакетов в режиме симуляции: по прибытии на каждое устройство.
+        if self.simulation {
+            let ready: Vec<(usize, DevId)> = match &self.anim {
+                Some(anim) => anim
+                    .path
+                    .iter()
+                    .enumerate()
+                    .filter(|(hop, _)| !anim.emitted.get(*hop).copied().unwrap_or(true) && anim.t >= *hop as f32)
+                    .map(|(hop, id)| (hop, *id))
+                    .collect(),
+                None => Vec::new(),
+            };
+            for (hop, dev_id) in ready {
+                if let Some(anim) = &mut self.anim {
+                    if hop < anim.emitted.len() {
+                        anim.emitted[hop] = true;
+                    }
+                }
+                self.emit_capture(dev_id, hop);
+            }
+        }
+        let mut anim_finished = false;
         if let Some(anim) = &mut self.anim {
             if !self.sim_paused {
                 let hops = anim.path.len().saturating_sub(1).max(1) as f32;
                 anim.t += dt * self.settings.anim_speed.max(0.2);
                 if anim.t > hops + 0.6 {
-                    self.anim = None;
+                    anim_finished = true;
                 }
                 ctx.request_repaint();
             }
+        }
+        if anim_finished {
+            self.anim = None;
+            self.sim_next_at = self.time + 0.4;
+            ctx.request_repaint();
+        }
+        if self.anim.is_none() && !self.sim_queue.is_empty() && self.time >= self.sim_next_at {
+            self.pop_dispatch_next();
         }
         if self.theme_dirty {
             theme::apply(
@@ -1022,6 +2099,14 @@ impl App {
         if ctrl && ctx.input(|i| i.key_pressed(egui::Key::N)) {
             self.new_topology();
         }
+        if !ctrl && !ctx.wants_keyboard_input() {
+            if shift && ctx.input(|i| i.key_pressed(egui::Key::S)) {
+                self.set_simulation(!self.simulation);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::P)) {
+                self.tool = Tool::SimplePdu;
+            }
+        }
         if ctrl && !ctx.wants_keyboard_input() {
             if ctx.input(|i| i.key_pressed(egui::Key::Z)) {
                 if shift { self.redo(); } else { self.undo(); }
@@ -1040,6 +2125,7 @@ impl App {
             self.pending = None;
             self.iface_picker = None;
             self.placing = None;
+            self.simple_src = None;
         }
         if f5 {
             self.load_demo();
@@ -1234,6 +2320,8 @@ impl App {
                 .on_hover_text("Соединить два устройства");
             ui.selectable_value(&mut self.tool, Tool::Delete, "Удалить")
                 .on_hover_text("Удалить устройство или связь");
+            ui.selectable_value(&mut self.tool, Tool::SimplePdu, "✉ PDU")
+                .on_hover_text("Add Simple PDU (клавиша P): кликните отправителя, затем получателя");
 
             if self.tool == Tool::Connect {
                 let cur = self.cable.title_ru();
@@ -1272,12 +2360,7 @@ impl App {
             ui.separator();
             let mut sim = self.simulation;
             if ui.checkbox(&mut sim, "Симуляция").changed() {
-                self.simulation = sim;
-                self.log_line(if sim {
-                    "Режим симуляции: пакеты анимируются"
-                } else {
-                    "Режим реального времени"
-                });
+                self.set_simulation(sim);
             }
             if self.simulation && ui.button("Пауза").clicked() {
                 self.sim_paused = !self.sim_paused;
@@ -2311,6 +3394,11 @@ impl App {
                         BottomTab::Pdu,
                         format!("PDU ({})", self.pdu.len()),
                     );
+                    ui.selectable_value(
+                        &mut self.bottom_tab,
+                        BottomTab::Simulation,
+                        format!("Симуляция ({})", self.captures.len()),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if let Some(id) = self.cli_dev {
                             if let Some(d) = self.topo.device(id) {
@@ -2330,6 +3418,7 @@ impl App {
                     BottomTab::Program => self.program_view(ui),
                     BottomTab::Log => self.log_view(ui),
                     BottomTab::Pdu => self.pdu_view(ui),
+                    BottomTab::Simulation => self.simulation_view(ui),
                 }
             });
     }
@@ -3396,6 +4485,8 @@ impl eframe::App for App {
             });
         self.dialogs(ctx);
         device::show(self, ctx);
+        self.packet_info_window(ctx);
+        self.flush_queued_cli_ping();
         terminal::cli_window(self, ctx);
         self.track_history();
         self.close_prompt(ctx);

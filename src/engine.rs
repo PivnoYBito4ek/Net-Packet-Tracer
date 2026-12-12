@@ -996,6 +996,9 @@ pub struct PingResult {
     pub encrypted: bool,
     pub tunnel: bool,
     pub nat: Vec<String>,
+    /// Индекс в path устройства, на котором пакет отброшен (None при успехе).
+    pub fail_hop: Option<usize>,
+    pub fail_reason: String,
 }
 
 impl PingResult {
@@ -1177,6 +1180,20 @@ fn nat_inbound_drop(dev: &Device, flow_src: Ipv4Addr, dst: Ipv4Addr, egress: &st
 
 pub fn simulate_ping(
     topo: &Topology,
+    src: DevId,
+    dst: Ipv4Addr,
+    source_iface: Option<&str>,
+) -> PingResult {
+    let mut r = simulate_ping_inner(topo, src, dst, source_iface);
+    if !r.success {
+        r.fail_reason = r.message.clone();
+        r.fail_hop = Some(r.path.len().saturating_sub(1));
+    }
+    r
+}
+
+fn simulate_ping_inner(
+    topo: &Topology,
     src_dev: DevId,
     dst_ip: Ipv4Addr,
     src_iface: Option<&str>,
@@ -1226,6 +1243,8 @@ pub fn simulate_ping(
         encrypted: false,
         tunnel: false,
         nat: Vec::new(),
+        fail_hop: None,
+        fail_reason: String::new(),
     };
 
     let mut flow_src = sip;
