@@ -1560,6 +1560,20 @@ impl Device {
         v
     }
 
+    /// Эффективный режим порта: в Media Bridge (client-bridge) WAN-порт
+    /// Wi-Fi Router ведёт себя как обычный LAN-порт бриджа (access VLAN 1),
+    /// иначе кабель в первый порт маршрутизатора-моста не попадал в L2-домен.
+    pub fn eff_mode(&self, idx: usize) -> PortMode {
+        let Some(p) = self.ports.get(idx) else {
+            return PortMode::Routed;
+        };
+        if self.kind == DevKind::WifiRouter && idx == 0 && self.wireless.mode == "client-bridge" {
+            PortMode::Access(1)
+        } else {
+            p.mode.clone()
+        }
+    }
+
     pub fn iface_ip(&self, iface: &str) -> Option<Ipv4Net> {
         let n = normalize_ifname(iface);
         if let Some(rest) = n.strip_prefix("vlan") {
@@ -2116,6 +2130,8 @@ pub struct Topology {
     pub links: Vec<Link>,
     pub next_id: DevId,
     pub next_link_id: LinkId,
+    /// В режиме симуляции беспроводная связь не ограничена сигналом/расстоянием.
+    pub sim_wireless_unlimited: bool,
 }
 
 impl Default for Topology {
@@ -2132,6 +2148,7 @@ impl Topology {
             links: Vec::new(),
             next_id: 1,
             next_link_id: 1,
+            sim_wireless_unlimited: false,
         }
     }
 

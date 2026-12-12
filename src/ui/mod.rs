@@ -20,7 +20,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "NTS — NetTopologySimulator";
-pub const APP_VERSION: &str = "1.4.3";
+pub const APP_VERSION: &str = "1.4.8";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
@@ -128,16 +128,22 @@ fn build_packet_info(app: &App, rec: &PduRecord, hop: usize, path: &[DevId]) -> 
     let seq = (hop + 1) as u16;
 
     let port_between = |a: DevId, b: DevId| -> Option<(usize, usize)> {
-        let link = app
+        if let Some(link) = app
             .topo
             .links
             .iter()
-            .find(|l| (l.a.dev == a && l.b.dev == b) || (l.a.dev == b && l.b.dev == a))?;
-        if link.a.dev == a {
-            Some((link.a.port, link.b.port))
-        } else {
-            Some((link.b.port, link.a.port))
+            .find(|l| (l.a.dev == a && l.b.dev == b) || (l.a.dev == b && l.b.dev == a))
+        {
+            return if link.a.dev == a {
+                Some((link.a.port, link.b.port))
+            } else {
+                Some((link.b.port, link.a.port))
+            };
         }
+        // Беспроводной хоп: wlan-порты обоих устройств.
+        let wa = app.topo.device(a)?.ports.iter().position(|p| p.media == PortMedia::Wireless)?;
+        let wb = app.topo.device(b)?.ports.iter().position(|p| p.media == PortMedia::Wireless)?;
+        Some((wa, wb))
     };
     let mac_of = |dev_id: DevId, port: usize| -> String {
         app.topo
@@ -399,14 +405,44 @@ fn build_packet_info(app: &App, rec: &PduRecord, hop: usize, path: &[DevId]) -> 
     } else {
         String::new()
     };
-    let l3_text = format!("{src_ip} -> {dst_ip}, TTL {ttl_in}{drop_suffix}");
+    // Зашифрованный транзит: пакет ещё не расшифрован этим устройством —
+    // видны только внешние заголовки и ESP, как в PDU Information Packet Tracer.
+    let encrypted_transit = rec.encrypted && !decrypted_here;
+    let outer_pair: Option<(Ipv4Addr, Ipv4Addr)> = if rec.encrypted {
+        ipsec_dev.as_ref().map(|(pd, map)| {
+            (
+                pd.l3_ifaces().first().map(|(_, n)| n.addr).unwrap_or(src_ip),
+                map.peer,
+            )
+        })
+    } else {
+        None
+    };
+    let esp_seed = u32::from(dst_ip) ^ ((seq as u32) << 8);
+    let esp_hex = pseudo_hex(esp_seed, 24);
+    let l3_text = if encrypted_transit {
+        match outer_pair {
+            Some((osrc, odst)) => {
+                format!("{osrc} -> {odst}, PROTO 50 (ESP), полезная нагрузка зашифрована{drop_suffix}")
+            }
+            None => format!("PROTO 50 (ESP), полезная нагрузка зашифрована{drop_suffix}"),
+        }
+    } else if rec.encrypted && decrypted_here {
+        format!("{src_ip} -> {dst_ip}, TTL {ttl_in} (после расшифровки ESP){drop_suffix}")
+    } else {
+        format!("{src_ip} -> {dst_ip}, TTL {ttl_in}{drop_suffix}")
+    };
     let osi = vec![
         (
             "Layer 7 · Application".to_string(),
-            if is_call {
+            if encrypted_transit {
+                "— (зашифровано ESP: полезная нагрузка не видна)".to_string()
+            } else if is_call {
                 "SIP INVITE / RTP media".to_string()
             } else if rec.text.starts_with("ARP") {
                 "—".to_string()
+            } else if return_leg {
+                "ICMP Echo Reply (данные NTS-PDU-PACKET)".to_string()
             } else {
                 "ICMP Echo Request (данные NTS-PDU-PACKET)".to_string()
             },
@@ -415,7 +451,9 @@ fn build_packet_info(app: &App, rec: &PduRecord, hop: usize, path: &[DevId]) -> 
         ("Layer 5 · Session".to_string(), "—".to_string()),
         (
             "Layer 4 · Transport".to_string(),
-            if is_call {
+            if encrypted_transit {
+                format!("ESP · SPI 0x{esp_seed:08X} · SEQ {seq}")
+            } else if is_call {
                 "UDP: 5060 (SIP) / 16384 (RTP)".to_string()
             } else {
                 "— (ICMP без портов)".to_string()
@@ -431,31 +469,80 @@ fn build_packet_info(app: &App, rec: &PduRecord, hop: usize, path: &[DevId]) -> 
             format!("{media_ru} · Preamble/SFD · исходящий порт {out_name}"),
         ),
     ];
-    let inbound = vec![
+    let mut inbound = vec![
         ("Входящий порт".into(), in_name.clone()),
         ("SRC MAC".into(), src_mac.clone()),
         ("DST MAC".into(), dst_mac.clone()),
         ("TTL (входящий)".into(), ttl_in.to_string()),
-        ("SRC IP".into(), src_ip.to_string()),
-        ("DST IP".into(), dst_ip.to_string()),
-        (
-            "Действие устройства".into(),
-            if fail_here {
-                format!("ОТБРОШЕН: {}", rec.fail_reason)
-            } else if hop + 1 >= path.len() {
-                "Доставлено получателю (decapsulation)".into()
-            } else {
-                "Переслано дальше (decapsulation -> маршрутизация -> encapsulation)".into()
-            },
-        ),
     ];
-    let mut outbound = vec![
-        ("Исходящий порт".into(), out_name.clone()),
-        ("SRC MAC".into(), src_mac.clone()),
-        ("DST MAC".into(), dst_mac.clone()),
-        ("TTL (исходящий)".into(), ttl_out.to_string()),
-        ("Следующее устройство".into(), next_name.clone()),
-    ];
+    if encrypted_transit {
+        if let Some((osrc, odst)) = outer_pair {
+            inbound.push(("SRC IP (внешний)".into(), osrc.to_string()));
+            inbound.push(("DST IP (внешний)".into(), odst.to_string()));
+        }
+        inbound.push(("PROTOCOL".into(), "50 (ESP)".into()));
+        inbound.push(("DATA (зашифровано)".into(), esp_hex.clone()));
+        inbound.push((
+            "Шифрование".into(),
+            "ESP активен: внутренний IP/ICMP на этом устройстве не виден".into(),
+        ));
+    } else {
+        inbound.push(("SRC IP".into(), src_ip.to_string()));
+        inbound.push(("DST IP".into(), dst_ip.to_string()));
+        if rec.encrypted && decrypted_here {
+            inbound.push((
+                "ESP (входящий)".into(),
+                "пакет прибыл зашифрованным (ESP), расшифрован на этом устройстве".into(),
+            ));
+        }
+    }
+    inbound.push((
+        "Действие устройства".into(),
+        if fail_here {
+            format!("ОТБРОШЕН: {}", rec.fail_reason)
+        } else if hop + 1 >= path.len() {
+            "Доставлено получателю (decapsulation)".into()
+        } else {
+            "Переслано дальше (decapsulation -> маршрутизация -> encapsulation)".into()
+        },
+    ));
+    let mut outbound: Vec<(String, String)> = if fail_here {
+        vec![
+            ("Исходящий порт".into(), "— (нет)".into()),
+            ("SRC MAC".into(), src_mac.clone()),
+            ("DST MAC".into(), dst_mac.clone()),
+            ("TTL (исходящий)".into(), "—".into()),
+            ("Следующее устройство".into(), "—".into()),
+            ("Действие".into(), format!("ОТБРОШЕНО: {}", rec.fail_reason)),
+        ]
+    } else {
+        vec![
+            ("Исходящий порт".into(), out_name.clone()),
+            ("SRC MAC".into(), src_mac.clone()),
+            ("DST MAC".into(), dst_mac.clone()),
+            ("TTL (исходящий)".into(), ttl_out.to_string()),
+            ("Следующее устройство".into(), next_name.clone()),
+        ]
+    };
+    if !fail_here {
+        if encrypted_transit {
+            if let Some((osrc, odst)) = outer_pair {
+                outbound.push(("SRC IP (внешний)".into(), osrc.to_string()));
+                outbound.push(("DST IP (внешний)".into(), odst.to_string()));
+            }
+            outbound.push(("PROTOCOL".into(), "50 (ESP)".into()));
+            outbound.push(("DATA (зашифровано)".into(), esp_hex.clone()));
+        } else {
+            outbound.push(("SRC IP".into(), src_ip.to_string()));
+            outbound.push(("DST IP".into(), dst_ip.to_string()));
+            if rec.encrypted && decrypted_here {
+                outbound.push((
+                    "После расшифровки ESP".into(),
+                    format!("{src_ip} -> {dst_ip} (открытый пакет)"),
+                ));
+            }
+        }
+    }
     if rec.encrypted {
         outbound.push((
             "ESP (IPsec)".into(),
@@ -1169,6 +1256,34 @@ impl App {
         self.log_line("Создана новая топология");
     }
 
+    pub fn load_vpn_demo(&mut self) {
+        self.topo = demo_vpn_topology();
+        self.file = None;
+        self.sessions.clear();
+        self.cli_dev = None;
+        self.select(None);
+        self.zoom = 1.0;
+        self.pan = Vec2::new(30.0, 20.0);
+        self.anim = None;
+        self.dirty = false;
+        self.reset_history();
+        self.log_line("Загружено VPN-демо: ACL + IPsec + GRE между сайтами".to_string());
+    }
+
+    pub fn load_pc_chain_demo(&mut self) {
+        self.topo = demo_pc_chain_topology();
+        self.file = None;
+        self.sessions.clear();
+        self.cli_dev = None;
+        self.select(None);
+        self.zoom = 1.0;
+        self.pan = Vec2::new(30.0, 20.0);
+        self.anim = None;
+        self.dirty = false;
+        self.reset_history();
+        self.log_line("Загружено демо: ПК — коммутатор — Wi-Fi Router — Media Bridge — коммутатор — ПК".to_string());
+    }
+
     pub fn load_nat_demo(&mut self) {
         self.topo = demo_nat_topology();
         self.file = None;
@@ -1475,10 +1590,11 @@ impl App {
         self.push_pdu_record(text.clone(), Some(src_ip), Some(ip), true, 1, res.path.clone());
         let smac = self.dev_mac_of_ip(from, src_ip);
         self.arp_learn(to, src_ip, smac);
+        let apath = engine::display_path(&self.topo, &res, ip);
         self.anim = Some(Anim {
             fail_hop: None,
-            emitted: vec![false; res.path.len()],
-            path: res.path.clone(),
+            emitted: vec![false; apath.len()],
+            path: apath,
             t: 0.0,
             success: true,
             label: format!("ARP -> {ip}"),
@@ -1495,10 +1611,11 @@ impl App {
         let text = format!("ARP Reply: {ip} is-at {mac}");
         self.push_pdu_record(text.clone(), Some(ip), Some(dst_ip), true, 1, res.path.clone());
         self.arp_learn(to, ip, mac);
+        let apath = engine::display_path(&self.topo, &res, dst_ip);
         self.anim = Some(Anim {
             fail_hop: None,
-            emitted: vec![false; res.path.len()],
-            path: res.path.clone(),
+            emitted: vec![false; apath.len()],
+            path: apath,
             t: 0.0,
             success: true,
             label: format!("ARP Reply <- {ip}"),
@@ -1595,13 +1712,23 @@ impl App {
         self.scenario = Some((src_name.clone(), dst.to_string(), res.success));
         // Успешный ping идёт туда-обратно: Echo Request до получателя,
         // затем Echo Reply с поменянными IP/MAC обратно к отправителю.
-        let mut anim_path = res.path.clone();
+        let mut anim_path = engine::display_path(&self.topo, &res, dst);
         if res.success && anim_path.len() >= 2 {
-            let back: Vec<DevId> = res.path.iter().rev().skip(1).copied().collect();
+            let back: Vec<DevId> = anim_path.iter().rev().skip(1).copied().collect();
             anim_path.extend(back);
         }
+        let anim_fail_hop = if res.success {
+            None
+        } else {
+            // Устройство отказа — последнее из L3-пути; в display-пути оно последнее.
+            if anim_path.len() > 1 {
+                Some(anim_path.len() - 1)
+            } else {
+                Some(0)
+            }
+        };
         self.anim = Some(Anim {
-            fail_hop: if res.success { None } else { Some(res.path.len().saturating_sub(1)) },
+            fail_hop: anim_fail_hop,
             emitted: vec![false; anim_path.len()],
             path: anim_path,
             t: 0.0,
@@ -2024,6 +2151,9 @@ impl App {
     }
 
     fn tick(&mut self, ctx: &egui::Context) {
+        // В режиме симуляции беспроводная сеть работает как проводная:
+        // ассоциация не зависит от расстояния/сигнала.
+        self.topo.sim_wireless_unlimited = self.simulation;
         let dt = ctx.input(|i| i.stable_dt).min(0.08);
         self.time += dt;
         // Захваты пакетов в режиме симуляции: по прибытии на каждое устройство.
@@ -2180,6 +2310,14 @@ impl App {
                         }
                         if ui.button("NAT-демо: PAT на маршрутизаторе").clicked() {
                             self.load_nat_demo();
+                            ui.close_menu();
+                        }
+                        if ui.button("Media Bridge: ПК—коммутатор—роутер—мост—коммутатор—ПК").clicked() {
+                            self.load_pc_chain_demo();
+                            ui.close_menu();
+                        }
+                        if ui.button("VPN-демо: ACL + IPsec + GRE").clicked() {
+                            self.load_vpn_demo();
                             ui.close_menu();
                         }
                         ui.separator();
@@ -5019,6 +5157,212 @@ pub fn demo_bridge_topology() -> Topology {
 
 /// Демо NAT (PAT): LAN за Wi-Fi Router ходит в «интернет» через один внешний IP,
 /// входящие пакеты снаружи без сессии отбрасываются.
+/// Демо цепочки: ПК — коммутатор — Wi-Fi Router (AP) — Media Bridge —
+/// коммутатор — ПК. Ping слева направо и обратно идёт через беспроводной мост.
+/// VPN-демо на базе основной топологии: трафик между сайтами идёт через
+/// GRE-туннель, защищённый IPsec (crypto map на WAN-портах), а ACL
+/// BLOCK_HOST на Router 2 отбрасывает ICMP от PC 2 в левую сеть.
+pub fn demo_vpn_topology() -> Topology {
+    let mut t = demo_topology();
+    t.title = "Демо VPN: ACL + IPsec + GRE между сайтами".to_string();
+
+    let r1 = t.devices.values().find(|d| d.name == "Router 1").unwrap().id;
+    let r2 = t.devices.values().find(|d| d.name == "Router 2").unwrap().id;
+
+    // Статические маршруты через GRE-туннель выигрывают у OSPF (admin 1 < 110).
+    if let Some(d) = t.device_mut(r1) {
+        d.routes.push(Route::static_route(
+            Ipv4Net::new(Ipv4Addr::new(192, 168, 20, 0), 24),
+            Some(Ipv4Addr::new(172, 16, 0, 2)),
+            Some("tunnel1".to_string()),
+        ));
+    }
+    if let Some(d) = t.device_mut(r2) {
+        d.routes.push(Route::static_route(
+            Ipv4Net::new(Ipv4Addr::new(192, 168, 10, 0), 24),
+            Some(Ipv4Addr::new(172, 16, 0, 1)),
+            Some("tunnel1".to_string()),
+        ));
+        let mut acl = Acl::new("BLOCK_HOST", AclKind::Extended);
+        acl.rules.push(AclRule {
+            action: AclAction::Deny,
+            proto: "icmp".to_string(),
+            src: Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 20, 10), 32)),
+            dst: Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 10, 0), 24)),
+            dst_port: None,
+        });
+        acl.rules.push(AclRule {
+            action: AclAction::Permit,
+            proto: "ip".to_string(),
+            src: None,
+            dst: None,
+            dst_port: None,
+        });
+        d.acls.push(acl);
+        d.ports[1].acl_in = Some("BLOCK_HOST".to_string());
+    }
+    t
+}
+
+pub fn demo_pc_chain_topology() -> Topology {
+    // Усиленная цепочка: ПК — коммутатор — Wi-Fi Router — Media Bridge —
+    // коммутатор — Router 2 — ПК. Между Router 1 (Wi-Fi Router) и Router 2
+    // поверх беспроводного моста подняты GRE-туннель и IPsec (ESP поверх GRE),
+    // на Router 2 ACL BLOCK_HOST отбрасывает ICMP от правого ПК.
+    let mut t = Topology::empty();
+    t.title = "Media Bridge: ПК - коммутатор - роутер - мост - коммутатор - ПК + IPsec/ACL".to_string();
+
+    let pc1 = t.add_device(DevKind::Pc, (95.0, 330.0));
+    let sw1 = t.add_device(DevKind::Mes2408, (265.0, 330.0));
+    let wr = t.add_device(DevKind::WifiRouter, (450.0, 330.0));
+    let br = t.add_device(DevKind::Wep3ax, (640.0, 330.0));
+    let sw2 = t.add_device(DevKind::Mes2408, (830.0, 330.0));
+    let r2 = t.add_device(DevKind::Esr100, (1000.0, 330.0));
+    let pc2 = t.add_device(DevKind::Pc, (1170.0, 330.0));
+
+    let _ = t.connect(Endpoint { dev: pc1, port: 0 }, Endpoint { dev: sw1, port: 0 }, CableType::Straight);
+    let _ = t.connect(Endpoint { dev: sw1, port: 1 }, Endpoint { dev: wr, port: 1 }, CableType::Straight);
+    let _ = t.connect(Endpoint { dev: br, port: 0 }, Endpoint { dev: sw2, port: 0 }, CableType::Straight);
+    let _ = t.connect(Endpoint { dev: sw2, port: 1 }, Endpoint { dev: r2, port: 0 }, CableType::Straight);
+    let _ = t.connect(Endpoint { dev: r2, port: 1 }, Endpoint { dev: pc2, port: 0 }, CableType::Straight);
+
+    if let Some(d) = t.device_mut(pc1) {
+        d.name = "PC Left".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 80, 20), 24));
+        d.gateway = Some(Ipv4Addr::new(192, 168, 80, 1));
+    }
+    if let Some(d) = t.device_mut(sw1) {
+        d.name = "Switch Left".to_string();
+    }
+    if let Some(d) = t.device_mut(wr) {
+        d.name = "Wi-Fi Router".to_string();
+        d.ports[1].desc = "LAN -> Switch Left".to_string();
+        d.ensure_vlan(1).ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 80, 1), 24));
+        d.wireless.enabled = true;
+        d.wireless.mode = "ap".to_string();
+        d.wireless.ssid = "HomeWiFi".to_string();
+        d.wireless.security = "wpa2".to_string();
+        d.wireless.password = "secret123".to_string();
+        d.wireless.channel = 6;
+        // IPsec на беспроводном интерфейсе (peer — Router 2 за мостом).
+        if let Some(wi) = d.ports.iter().position(|p| p.media == PortMedia::Wireless) {
+            d.ports[wi].crypto_map = Some("CM".to_string());
+        }
+        d.ipsec.isakmp_policy = Some("10".to_string());
+        d.ipsec.transform_sets.push("TS-AES256".to_string());
+        d.ipsec.maps.push(CryptoMap {
+            name: "CM".to_string(),
+            seq: 10,
+            peer: Ipv4Addr::new(192, 168, 80, 2),
+            transform: "TS-AES256".to_string(),
+            acl: Some("IPSEC_TRAFFIC".to_string()),
+            psk: "nts-psk".to_string(),
+            enabled: true,
+        });
+        let mut iacl = Acl::new("IPSEC_TRAFFIC", AclKind::Extended);
+        iacl.rules.push(AclRule {
+            action: AclAction::Permit,
+            proto: "ip".to_string(),
+            src: Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 80, 0), 24)),
+            dst: Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 90, 0), 24)),
+            dst_port: None,
+        });
+        d.acls.push(iacl);
+        d.tunnels.push(Tunnel {
+            id: 1,
+            mode: TunnelMode::Gre,
+            source: Some(Ipv4Addr::new(192, 168, 80, 1)),
+            dest: Some(Ipv4Addr::new(192, 168, 80, 2)),
+            ip: Some(Ipv4Net::new(Ipv4Addr::new(172, 16, 0, 1), 30)),
+            enabled: true,
+            keepalive: false,
+        });
+        d.routes.push(Route::static_route(
+            Ipv4Net::new(Ipv4Addr::new(192, 168, 90, 0), 24),
+            Some(Ipv4Addr::new(172, 16, 0, 2)),
+            Some("tunnel1".to_string()),
+        ));
+    }
+    if let Some(d) = t.device_mut(br) {
+        d.name = "Media Bridge".to_string();
+        d.ports[0].desc = "LAN -> Switch Right".to_string();
+        d.wireless.enabled = true;
+        d.wireless.mode = "client-bridge".to_string();
+        d.wireless.ssid = "HomeWiFi".to_string();
+        d.wireless.security = "wpa2".to_string();
+        d.wireless.password = "secret123".to_string();
+        d.wireless.channel = 6;
+    }
+    if let Some(d) = t.device_mut(sw2) {
+        d.name = "Switch Right".to_string();
+    }
+    if let Some(d) = t.device_mut(r2) {
+        d.name = "Router 2".to_string();
+        d.ports[0].desc = "К Media Bridge (транзит 192.168.80.0/24)".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 80, 2), 24));
+        d.ports[0].crypto_map = Some("CM".to_string());
+        d.ports[1].desc = "LAN -> PC Right".to_string();
+        d.ports[1].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 90, 1), 24));
+        d.ipsec.isakmp_policy = Some("10".to_string());
+        d.ipsec.transform_sets.push("TS-AES256".to_string());
+        d.ipsec.maps.push(CryptoMap {
+            name: "CM".to_string(),
+            seq: 10,
+            peer: Ipv4Addr::new(192, 168, 80, 1),
+            transform: "TS-AES256".to_string(),
+            acl: Some("IPSEC_TRAFFIC".to_string()),
+            psk: "nts-psk".to_string(),
+            enabled: true,
+        });
+        let mut iacl = Acl::new("IPSEC_TRAFFIC", AclKind::Extended);
+        iacl.rules.push(AclRule {
+            action: AclAction::Permit,
+            proto: "ip".to_string(),
+            src: Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 90, 0), 24)),
+            dst: Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 80, 0), 24)),
+            dst_port: None,
+        });
+        d.acls.push(iacl);
+        let mut acl = Acl::new("BLOCK_HOST", AclKind::Extended);
+        acl.rules.push(AclRule {
+            action: AclAction::Deny,
+            proto: "icmp".to_string(),
+            src: Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 90, 10), 32)),
+            dst: Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 80, 0), 24)),
+            dst_port: None,
+        });
+        acl.rules.push(AclRule {
+            action: AclAction::Permit,
+            proto: "ip".to_string(),
+            src: None,
+            dst: None,
+            dst_port: None,
+        });
+        d.acls.push(acl);
+        d.ports[1].acl_in = Some("BLOCK_HOST".to_string());
+        d.tunnels.push(Tunnel {
+            id: 1,
+            mode: TunnelMode::Gre,
+            source: Some(Ipv4Addr::new(192, 168, 80, 2)),
+            dest: Some(Ipv4Addr::new(192, 168, 80, 1)),
+            ip: Some(Ipv4Net::new(Ipv4Addr::new(172, 16, 0, 2), 30)),
+            enabled: true,
+            keepalive: false,
+        });
+        d.routes.push(Route::static_route(
+            Ipv4Net::new(Ipv4Addr::new(192, 168, 80, 0), 24),
+            Some(Ipv4Addr::new(172, 16, 0, 1)),
+            Some("tunnel1".to_string()),
+        ));
+    }
+    if let Some(d) = t.device_mut(pc2) {
+        d.name = "PC Right".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 90, 10), 24));
+        d.gateway = Some(Ipv4Addr::new(192, 168, 90, 1));
+    }
+    t
+}
+
 pub fn demo_nat_topology() -> Topology {
     let mut t = Topology::empty();
     t.title = "Демо NAT: PAT на Wi-Fi Router".to_string();
@@ -5416,6 +5760,193 @@ mod nat_bridge_tests {
         assert_eq!(peer.ap, up);
         let r = engine::simulate_ping(&t, pc, Ipv4Addr::new(192, 168, 60, 10), None);
         assert!(r.success, "PC за Wi-Fi Router Media Bridge: {}", r.message);
+    }
+
+    #[test]
+    fn wireless_far_client_works_only_in_simulation() {
+        let mut t = Topology::empty();
+        let up = t.add_device(DevKind::WifiRouter, (150.0, 200.0));
+        let lap = t.add_device(DevKind::Laptop, (950.0, 200.0));
+        let srv = t.add_device(DevKind::Server, (150.0, 420.0));
+        let _ = t.connect(
+            Endpoint { dev: up, port: 1 },
+            Endpoint { dev: srv, port: 0 },
+            CableType::Straight,
+        );
+        if let Some(d) = t.device_mut(up) {
+            d.name = "Wi-Fi Router Far".to_string();
+            d.ensure_vlan(1).ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 70, 1), 24));
+            d.wireless.enabled = true;
+            d.wireless.mode = "ap".to_string();
+            d.wireless.ssid = "HomeWiFi".to_string();
+            d.wireless.security = "wpa2".to_string();
+            d.wireless.password = "secret123".to_string();
+        }
+        if let Some(d) = t.device_mut(lap) {
+            d.name = "Laptop Far".to_string();
+            let widx = d.ports.iter().position(|p| p.media == PortMedia::Wireless).unwrap();
+            d.ports[widx].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 70, 20), 24));
+            d.gateway = Some(Ipv4Addr::new(192, 168, 70, 1));
+            d.wireless.enabled = true;
+            d.wireless.ssid = "HomeWiFi".to_string();
+            d.wireless.security = "wpa2".to_string();
+            d.wireless.password = "secret123".to_string();
+        }
+        if let Some(d) = t.device_mut(srv) {
+            d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 70, 10), 24));
+            d.gateway = Some(Ipv4Addr::new(192, 168, 70, 1));
+        }
+        // Вне симуляции: слишком далеко — ассоциации нет, пакетов нет.
+        assert!(engine::wireless_peer(&t, lap).is_none());
+        let off = engine::simulate_ping(&t, lap, Ipv4Addr::new(192, 168, 70, 10), None);
+        assert!(!off.success, "без режима симуляции далёкий клиент недоступен");
+        // В режиме симуляции беспроводная связь работает как проводная.
+        t.sim_wireless_unlimited = true;
+        assert!(engine::wireless_peer(&t, lap).is_some());
+        let on = engine::simulate_ping(&t, lap, Ipv4Addr::new(192, 168, 70, 10), None);
+        assert!(on.success, "в симуляции беспроводной ping должен проходить: {}", on.message);
+    }
+
+    #[test]
+    fn pc_switch_router_bridge_switch_pc_chain() {
+        // ПК — Коммутатор — Wi-Fi Router (AP) — Media Bridge (AP client-bridge)
+        //   — Коммутатор — ПК: ping в обе стороны.
+        let mut t = Topology::empty();
+        let pc1 = t.add_device(DevKind::Pc, (110.0, 320.0));
+        let sw1 = t.add_device(DevKind::Mes2408, (290.0, 320.0));
+        let wr = t.add_device(DevKind::WifiRouter, (480.0, 320.0));
+        let br = t.add_device(DevKind::Wep3ax, (670.0, 320.0));
+        let sw2 = t.add_device(DevKind::Mes2408, (860.0, 320.0));
+        let pc2 = t.add_device(DevKind::Pc, (1040.0, 320.0));
+        let _ = t.connect(Endpoint { dev: pc1, port: 0 }, Endpoint { dev: sw1, port: 0 }, CableType::Straight);
+        let _ = t.connect(Endpoint { dev: sw1, port: 1 }, Endpoint { dev: wr, port: 1 }, CableType::Straight);
+        let _ = t.connect(Endpoint { dev: br, port: 0 }, Endpoint { dev: sw2, port: 0 }, CableType::Straight);
+        let _ = t.connect(Endpoint { dev: sw2, port: 1 }, Endpoint { dev: pc2, port: 0 }, CableType::Straight);
+        if let Some(d) = t.device_mut(wr) {
+            d.name = "Wi-Fi Router".to_string();
+            d.ensure_vlan(1).ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 80, 1), 24));
+            d.wireless.enabled = true;
+            d.wireless.mode = "ap".to_string();
+            d.wireless.ssid = "HomeWiFi".to_string();
+            d.wireless.security = "wpa2".to_string();
+            d.wireless.password = "secret123".to_string();
+        }
+        if let Some(d) = t.device_mut(br) {
+            d.name = "Media Bridge".to_string();
+            d.wireless.enabled = true;
+            d.wireless.mode = "client-bridge".to_string();
+            d.wireless.ssid = "HomeWiFi".to_string();
+            d.wireless.security = "wpa2".to_string();
+            d.wireless.password = "secret123".to_string();
+        }
+        if let Some(d) = t.device_mut(pc1) {
+            d.name = "PC Left".to_string();
+            d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 80, 20), 24));
+            d.gateway = Some(Ipv4Addr::new(192, 168, 80, 1));
+        }
+        if let Some(d) = t.device_mut(pc2) {
+            d.name = "PC Right".to_string();
+            d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 80, 30), 24));
+            d.gateway = Some(Ipv4Addr::new(192, 168, 80, 1));
+        }
+        assert!(engine::wireless_peer(&t, br).is_some(), "Media Bridge must associate");
+        let fwd = engine::simulate_ping(&t, pc1, Ipv4Addr::new(192, 168, 80, 30), None);
+        assert!(fwd.success, "PC Left -> PC Right: {}", fwd.message);
+        let disp = engine::display_path(&t, &fwd, Ipv4Addr::new(192, 168, 80, 30));
+        assert_eq!(disp, vec![pc1, sw1, wr, br, sw2, pc2], "display path: {disp:?}");
+        // Путь L3 содержит только оконечные маршрутизируемые устройства;
+        // коммутаторы и мост прозрачны на L2, поэтому проверяем сам факт доставки.
+        let back = engine::simulate_ping(&t, pc2, Ipv4Addr::new(192, 168, 80, 20), None);
+        assert!(back.success, "PC Right -> PC Left: {}", back.message);
+    }
+
+    #[test]
+    fn pc_chain_via_wifi_router_bridge_wan_port() {
+        // Тот же ПК—SW—WR—Media Bridge—SW—ПК, но мост — Wi-Fi Router
+        // в client-bridge, подключённый к правому коммутатору кабелем
+        // в первый порт (WAN): в режиме моста он обязан работать как LAN.
+        let mut t = Topology::empty();
+        let pc1 = t.add_device(DevKind::Pc, (110.0, 320.0));
+        let sw1 = t.add_device(DevKind::Mes2408, (290.0, 320.0));
+        let wr = t.add_device(DevKind::WifiRouter, (480.0, 320.0));
+        let br = t.add_device(DevKind::WifiRouter, (670.0, 320.0));
+        let sw2 = t.add_device(DevKind::Mes2408, (860.0, 320.0));
+        let pc2 = t.add_device(DevKind::Pc, (1040.0, 320.0));
+        let _ = t.connect(Endpoint { dev: pc1, port: 0 }, Endpoint { dev: sw1, port: 0 }, CableType::Straight);
+        let _ = t.connect(Endpoint { dev: sw1, port: 1 }, Endpoint { dev: wr, port: 1 }, CableType::Straight);
+        let _ = t.connect(Endpoint { dev: br, port: 0 }, Endpoint { dev: sw2, port: 0 }, CableType::Straight);
+        let _ = t.connect(Endpoint { dev: sw2, port: 1 }, Endpoint { dev: pc2, port: 0 }, CableType::Straight);
+        if let Some(d) = t.device_mut(wr) {
+            d.ensure_vlan(1).ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 81, 1), 24));
+            d.wireless.enabled = true;
+            d.wireless.mode = "ap".to_string();
+            d.wireless.ssid = "HomeWiFi".to_string();
+            d.wireless.security = "wpa2".to_string();
+            d.wireless.password = "secret123".to_string();
+        }
+        if let Some(d) = t.device_mut(br) {
+            d.name = "Media Bridge Router".to_string();
+            d.wireless.enabled = true;
+            d.wireless.mode = "client-bridge".to_string();
+            d.wireless.ssid = "HomeWiFi".to_string();
+            d.wireless.security = "wpa2".to_string();
+            d.wireless.password = "secret123".to_string();
+        }
+        if let Some(d) = t.device_mut(pc1) {
+            d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 81, 20), 24));
+            d.gateway = Some(Ipv4Addr::new(192, 168, 81, 1));
+        }
+        if let Some(d) = t.device_mut(pc2) {
+            d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 81, 30), 24));
+            d.gateway = Some(Ipv4Addr::new(192, 168, 81, 1));
+        }
+        let fwd = engine::simulate_ping(&t, pc1, Ipv4Addr::new(192, 168, 81, 30), None);
+        assert!(fwd.success, "PC Left -> PC Right через WAN-порт моста: {}", fwd.message);
+        let back = engine::simulate_ping(&t, pc2, Ipv4Addr::new(192, 168, 81, 20), None);
+        assert!(back.success, "PC Right -> PC Left через WAN-порт моста: {}", back.message);
+    }
+
+    #[test]
+    fn vpn_demo_gre_ipsec_and_acl() {
+        let t = demo_vpn_topology();
+        let pc1 = by_name(&t, "PC 1");
+        let pc2 = by_name(&t, "PC 2");
+        // PC1 -> PC2: через GRE-туннель, дополнительно зашифровано IPsec.
+        let fwd = engine::simulate_ping(&t, pc1, Ipv4Addr::new(192, 168, 20, 10), None);
+        assert!(fwd.success, "PC1->PC2 через VPN: {}", fwd.message);
+        assert!(fwd.tunnel, "пакеты должны идти через GRE-туннель");
+        assert!(fwd.encrypted, "пакеты должны быть зашифрованы IPsec");
+        // PC2 -> PC1: ACL BLOCK_HOST отбрасывает ICMP от PC2 на Router 2.
+        let back = engine::simulate_ping(&t, pc2, Ipv4Addr::new(192, 168, 10, 10), None);
+        assert!(!back.success, "ACL должен отбросить обратный ping");
+        assert!(
+            back.message.contains("ACL") || back.message.contains("BLOCK_HOST"),
+            "причина — ACL: {}",
+            back.message
+        );
+    }
+
+    #[test]
+    fn pc_chain_demo_ipsec_gre_acl() {
+        let t = demo_pc_chain_topology();
+        let pc1 = by_name(&t, "PC Left");
+        let pc2 = by_name(&t, "PC Right");
+        let fwd = engine::simulate_ping(&t, pc1, Ipv4Addr::new(192, 168, 90, 10), None);
+        assert!(fwd.success, "PC Left -> PC Right через мост+VPN: {}", fwd.message);
+        assert!(fwd.tunnel, "трафик должен идти через GRE-туннель");
+        assert!(fwd.encrypted, "трафик должен быть зашифрован IPsec");
+        let disp = engine::display_path(&t, &fwd, Ipv4Addr::new(192, 168, 90, 10));
+        for name in ["Switch Left", "Wi-Fi Router", "Media Bridge", "Switch Right", "Router 2"] {
+            let id = by_name(&t, name);
+            assert!(disp.contains(&id), "display path должен включать {name}: {disp:?}");
+        }
+        let back = engine::simulate_ping(&t, pc2, Ipv4Addr::new(192, 168, 80, 20), None);
+        assert!(!back.success, "ACL BLOCK_HOST должен отбросить обратный ping");
+        assert!(
+            back.message.contains("ACL") || back.message.contains("BLOCK_HOST"),
+            "причина — ACL: {}",
+            back.message
+        );
     }
 
     #[test]

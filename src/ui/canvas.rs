@@ -926,6 +926,25 @@ fn draw_grid(painter: &egui::Painter, rect: Rect, app: &App) {    let step = app
 fn draw_anim(app: &mut App, painter: &egui::Painter, rect: Rect) {
     let Some(anim) = &app.anim else { return };
     if anim.path.len() < 2 {
+        // Пакет отброшен на первом же устройстве: конверт с крестом у источника.
+        if !anim.success {
+            if let Some(d) = app.topo.device(anim.path[0]) {
+                let p = w2s(app, rect, d.pos);
+                let env = Rect::from_center_size(p + Vec2::new(0.0, -16.0), Vec2::new(20.0, 13.0));
+                app.anim_env = Some((env.center(), 0));
+                painter.rect_filled(env, egui::CornerRadius::same(2), Color32::from_rgb(250, 245, 230));
+                painter.rect_stroke(env, egui::CornerRadius::same(2), Stroke::new(1.0, theme::err()), StrokeKind::Inside);
+                let inset = 3.0;
+                painter.line_segment(
+                    [env.left_top() + Vec2::new(inset, inset), env.right_bottom() - Vec2::new(inset, inset)],
+                    Stroke::new(2.2, theme::err()),
+                );
+                painter.line_segment(
+                    [env.right_top() + Vec2::new(-inset, inset), env.left_bottom() + Vec2::new(inset, -inset)],
+                    Stroke::new(2.2, theme::err()),
+                );
+            }
+        }
         return;
     }
     let hops = (anim.path.len() - 1) as f32;

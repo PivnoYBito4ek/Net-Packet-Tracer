@@ -44,8 +44,8 @@ enum WireTag {
 }
 
 /// VLAN, которые порт несёт на канальном уровне.
-fn port_vlans(p: &Port, global: &[u16]) -> Vec<u16> {
-    match &p.mode {
+fn port_vlans(mode: &PortMode, global: &[u16]) -> Vec<u16> {
+    match mode {
         PortMode::Routed => vec![0],
         PortMode::Access(v) => vec![*v],
         PortMode::Trunk { native, allowed } => {
@@ -68,8 +68,8 @@ fn port_vlans(p: &Port, global: &[u16]) -> Vec<u16> {
     }
 }
 
-fn wire_tags(p: &Port, global: &[u16]) -> Vec<WireTag> {
-    match &p.mode {
+fn wire_tags(mode: &PortMode, global: &[u16]) -> Vec<WireTag> {
+    match mode {
         PortMode::Routed => vec![WireTag::Untagged(0)],
         PortMode::Access(v) => vec![WireTag::Untagged(*v)],
         PortMode::Trunk { native, allowed } => {
@@ -93,9 +93,9 @@ fn wire_tags(p: &Port, global: &[u16]) -> Vec<WireTag> {
 }
 
 /// Какие VLAN соединяет конкретная связь (с учётом тегов/нативных VLAN).
-fn link_vlans(pa: &Port, pb: &Port, global: &[u16]) -> Vec<u16> {
-    let ta = wire_tags(pa, global);
-    let tb = wire_tags(pb, global);
+fn link_vlans(ma: &PortMode, mb: &PortMode, global: &[u16]) -> Vec<u16> {
+    let ta = wire_tags(ma, global);
+    let tb = wire_tags(mb, global);
     let mut out: Vec<u16> = Vec::new();
     for a in &ta {
         for b in &tb {
@@ -132,14 +132,21 @@ fn link_vlans(pa: &Port, pb: &Port, global: &[u16]) -> Vec<u16> {
     out
 }
 
-fn port_carries_vlan(p: &Port, v: u16) -> bool {
-    p.carries(Some(v))
+fn port_carries_vlan(mode: &PortMode, v: u16) -> bool {
+    match mode {
+        PortMode::Access(x) => *x == v,
+        PortMode::Trunk { native, allowed } => {
+            *native == v || allowed.contains(&v) || allowed.is_empty()
+        }
+        PortMode::Routed => v == 0,
+    }
 }
 
 /// Ключ узла: порт всегда в разрезе VLAN; routed-порт живёт в VLAN 0.
 fn node_key(topo: &Topology, dev: DevId, idx: usize, v: u16) -> Option<(DevId, usize, u16)> {
-    let p = topo.device(dev)?.ports.get(idx)?;
-    Some((dev, idx, if p.is_l3() { 0 } else { v }))
+    let d = topo.device(dev)?;
+    let mode = d.eff_mode(idx);
+    Some((dev, idx, if mode == PortMode::Routed { 0 } else { v }))
 }
 
 /// Карта L2-доменов: домен считается отдельно для каждого VLAN,
@@ -197,7 +204,7 @@ impl L2Map {
             if !pa.enabled || !pb.enabled {
                 continue;
             }
-            let vs = link_vlans(pa, pb, &global_vec);
+            let vs = link_vlans(&da.eff_mode(l.a.port), &db.eff_mode(l.b.port), &global_vec);
             if !vs.is_empty() {
                 link_vs.insert(l.id, vs);
             }
@@ -208,7 +215,7 @@ impl L2Map {
         let mut index: BTreeMap<(DevId, usize, u16), usize> = BTreeMap::new();
         for d in topo.devices.values() {
             for (i, p) in d.ports.iter().enumerate() {
-                for v in port_vlans(p, &global_vec) {
+                for v in port_vlans(&d.eff_mode(i), &global_vec) {
                     let k = (d.id, i, v);
                     if !index.contains_key(&k) {
                         index.insert(k, keys.len());
@@ -265,8 +272,8 @@ impl L2Map {
                 continue;
             }
             let mut vlans: Vec<u16> = Vec::new();
-            for p in &d.ports {
-                for v in port_vlans(p, &global_vec) {
+            for (pi, _) in d.ports.iter().enumerate() {
+                for v in port_vlans(&d.eff_mode(pi), &global_vec) {
                     if v != 0 && !vlans.contains(&v) {
                         vlans.push(v);
                     }
@@ -277,7 +284,7 @@ impl L2Map {
                     .ports
                     .iter()
                     .enumerate()
-                    .filter(|(_, p)| p.enabled && p.mode != PortMode::Routed && port_carries_vlan(p, v))
+                    .filter(|(i, p)| p.enabled && d.eff_mode(*i) != PortMode::Routed && port_carries_vlan(&d.eff_mode(*i), v))
                     .map(|(i, _)| i)
                     .collect();
                 for w in ports.windows(2) {
@@ -441,7 +448,7 @@ pub fn wireless_peer(topo: &Topology, client_id: DevId) -> Option<WifiPeer> {
             continue;
         }
         let signal = wireless_signal(client.pos, ap.pos);
-        if signal < 20 {
+        if signal < 20 && !topo.sim_wireless_unlimited {
             continue;
         }
         let peer = WifiPeer {
@@ -489,7 +496,7 @@ pub fn wireless_block_reason(topo: &Topology, client_id: DevId) -> Option<String
             None => sig,
         });
         if wireless_auth_ok(client, ap) {
-            if sig >= 20 {
+            if sig >= 20 || topo.sim_wireless_unlimited {
                 return None;
             }
             return Some(format!(
@@ -1061,7 +1068,27 @@ fn ipsec_check(
     };
     let idx = match d.port_index(iface) {
         Some(i) => i,
-        None => return Ok(false),
+        None => {
+            // Туннельный интерфейс: crypto map может стоять на физическом
+            // порту — источнике туннеля (IPsec поверх GRE).
+            let tid = iface
+                .strip_prefix("tunnel")
+                .and_then(|s| s.trim().parse::<u16>().ok());
+            let src_ip = tid
+                .and_then(|id| d.tunnels.iter().find(|x| x.id == id))
+                .and_then(|x| x.source);
+            match src_ip
+                .and_then(|sip| {
+                    d.ports
+                        .iter()
+                        .position(|p| p.ip.map(|n| n.addr) == Some(sip) && p.crypto_map.is_some())
+                })
+                .or_else(|| d.ports.iter().position(|p| p.crypto_map.is_some()))
+            {
+                Some(i) => i,
+                None => return Ok(false),
+            }
+        }
     };
     let p = &d.ports[idx];
     let map_name = match &p.crypto_map {
@@ -1176,6 +1203,89 @@ fn nat_inbound_drop(dev: &Device, flow_src: Ipv4Addr, dst: Ipv4Addr, egress: &st
         Some(net) => net.contains(dst) && !net.contains(flow_src),
         None => false,
     }
+}
+
+/// BFS-обход по физическим связям и беспроводным ассоциациям (L2-соседство).
+fn l2_walk(topo: &Topology, from: DevId, to: DevId) -> Vec<DevId> {
+    if from == to {
+        return vec![from];
+    }
+    let mut prev: std::collections::HashMap<DevId, DevId> = std::collections::HashMap::new();
+    let mut queue: std::collections::VecDeque<DevId> = std::collections::VecDeque::new();
+    queue.push_back(from);
+    prev.insert(from, from);
+    let neighbors = |id: DevId, topo: &Topology| -> Vec<DevId> {
+        let mut out: Vec<DevId> = Vec::new();
+        for l in &topo.links {
+            if l.a.dev == id && !out.contains(&l.b.dev) {
+                out.push(l.b.dev);
+            }
+            if l.b.dev == id && !out.contains(&l.a.dev) {
+                out.push(l.a.dev);
+            }
+        }
+        if let Some(peer) = wireless_peer(topo, id) {
+            if !out.contains(&peer.ap) {
+                out.push(peer.ap);
+            }
+        }
+        for d in topo.devices.values() {
+            if wireless_peer(topo, d.id).map(|p| p.ap) == Some(id) && !out.contains(&d.id) {
+                out.push(d.id);
+            }
+        }
+        out
+    };
+    while let Some(cur) = queue.pop_front() {
+        for nb in neighbors(cur, topo) {
+            if !prev.contains_key(&nb) {
+                prev.insert(nb, cur);
+                if nb == to {
+                    let mut path = vec![to];
+                    let mut x = to;
+                    while x != from {
+                        x = prev[&x];
+                        path.push(x);
+                    }
+                    path.reverse();
+                    return path;
+                }
+                queue.push_back(nb);
+            }
+        }
+    }
+    vec![from]
+}
+
+/// Путь пакета для анимации и Event List: L3-путь PingResult разворачивается
+/// в последовательность всех промежуточных L2-устройств (коммутаторы, AP, мост),
+/// как это показывает Packet Tracer в режиме симуляции. Для ping внутри одной
+/// подсети L3-путь состоит только из отправителя — без этого конверту негде идти.
+pub fn display_path(topo: &Topology, res: &PingResult, dst_ip: Ipv4Addr) -> Vec<DevId> {
+    let mut seq = res.path.clone();
+    if seq.is_empty() {
+        return seq;
+    }
+    if res.success {
+        if let Some((oid, _)) = owner_of_ip(topo, dst_ip) {
+            if seq.last() != Some(&oid) {
+                seq.push(oid);
+            }
+        }
+    }
+    let mut out: Vec<DevId> = Vec::new();
+    for w in seq.windows(2) {
+        let walk = l2_walk(topo, w[0], w[1]);
+        if out.is_empty() {
+            out.extend(walk);
+        } else {
+            out.extend(walk.into_iter().skip(1));
+        }
+    }
+    if out.is_empty() {
+        out = seq;
+    }
+    out
 }
 
 pub fn simulate_ping(
@@ -1410,6 +1520,19 @@ fn simulate_ping_inner(
                         return result;
                     };
                     result.tunnel = true;
+                    // IPsec поверх GRE: crypto map может стоять на физическом
+                    // порту — источнике туннеля (см. ipsec_check).
+                    match ipsec_check(topo, dev.id, iface, flow_src, dst_ip) {
+                        Ok(enc) => {
+                            if enc {
+                                result.encrypted = true;
+                            }
+                        }
+                        Err(e) => {
+                            result.message = e;
+                            return result;
+                        }
+                    }
                     match tunnel_up(topo, dev.id, tun) {
                         Ok(remote_id) => {
                             if let Some(rd) = topo.device(remote_id) {

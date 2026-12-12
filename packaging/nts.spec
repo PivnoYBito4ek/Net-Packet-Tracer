@@ -1,5 +1,5 @@
 Name:           nts
-Version:        1.4.3
+Version:        1.4.8
 Release:        1%{?dist}
 Summary:        Net Packet Tracer (NTS) — симулятор сетей с открытым кодом
 
@@ -49,6 +49,21 @@ install -Dm0644 assets/icon.png %{buildroot}%{_datadir}/icons/hicolor/512x512/ap
 %{_datadir}/icons/hicolor/512x512/apps/nts.png
 
 %changelog
+* Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.4.8-1
+- Зашифрованный трафик в Packet Info виден только снаружи (ESP); цепочка Media Bridge усилена IPsec/GRE/ACL
+
+* Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.4.7-1
+- VPN-демо: GRE + IPsec + ACL в рабочем пути пакета между сайтами
+
+* Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.4.6-1
+- Конверт и захваты симуляции видны на каждом L2-устройстве пути, включая цепочки в одной подсети
+
+* Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.4.5-1
+- Цепочка ПК-коммутатор-роутер-Media Bridge-коммутатор-ПК; WAN-порт моста как LAN
+
+* Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.4.4-1
+- В режиме симуляции беспроводная сеть работает как проводная (без порога сигнала)
+
 * Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.4.3-1
 - Ping в симуляции ходит туда-обратно (Echo Request/Reply); CLI ping серией round-trip
 
